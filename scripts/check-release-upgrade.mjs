@@ -165,6 +165,7 @@ try {
     const config = await invoke('config_get');
     config.app.reduceTransparency = true;
     config.app.tray = false;
+    config.app.showSplash = false;
     config.app.closeToTray = false;
     config.tgws.port = 32144;
     await invoke('config_set', { config });
@@ -177,6 +178,7 @@ try {
     await settings();
     await click('Проверить обновления');
     await poll(() => evaluate('document.querySelector("[role=dialog] h2")?.textContent === ' + JSON.stringify('VELIORA ' + expected)), 29000, 'manual update notification');
+    await delay(450);
     await click('Обновить сейчас');
     const capture = await poll(async () => {
       try { return await evaluate('document.querySelector(".app-update-progress")?.textContent'); }
@@ -211,12 +213,18 @@ try {
     const after = await invoke('config_get');
     assert.equal(after.app.reduceTransparency, true);
     assert.equal(after.app.tray, false);
+    assert.equal(after.app.showSplash, false);
     assert.equal(after.tgws.port, 32144);
     assert(after.zapret.managedSites.some(site => site.domain === 'example.net'));
     const upToDate = await invoke('app_update_check');
     assert.equal(upToDate.latest, expected);
     assert.equal(upToDate.offer, null);
     await settings();
+    await poll(() => evaluate('[...document.querySelectorAll("button")].some(b=>!b.disabled&&b.textContent.trim()==="Проверить обновления")'), 25000, 'ready to check again');
+    await click('Проверить обновления');
+    await poll(() => evaluate('(()=>{const versions=[...document.querySelectorAll(".app-update-details dd")];return versions[0]?.textContent===' + JSON.stringify(expected) + ' && versions[1]?.textContent===' + JSON.stringify(expected) + '})()'), 25000, 'installed and latest version visible in Settings');
+    await evaluate('document.querySelector(".app-update-details").closest("section").scrollIntoView({block:"center",behavior:"instant"})');
+    await delay(450);
     await screenshot('updated-' + installed + '-to-' + expected);
     console.log(JSON.stringify({ from: installed, to: expected, automaticallyRelaunched, showedProgress: capture !== 'handoff', settingsPreserved: true }));
   }
