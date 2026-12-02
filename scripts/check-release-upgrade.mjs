@@ -126,7 +126,7 @@ function fileVersion() {
 }
 function installedProcesses() {
   const script = "$matching=@(Get-Process -Name VELIORA -ErrorAction SilentlyContinue | Where-Object Path -IEQ '"
-    + installedPath + "'); ConvertTo-Json -Compress -InputObject @($matching | Select-Object Id,MainWindowHandle)";
+    + installedPath + "'); ConvertTo-Json -Compress -InputObject @($matching | Select-Object Id,@{Name='MainWindowHandle';Expression={$_.MainWindowHandle.ToInt64()}})";
   return JSON.parse(powershell(script));
 }
 function closeStartedWindow(pid) {
@@ -164,6 +164,7 @@ try {
     assert.notEqual(installed, expected);
     const config = await invoke('config_get');
     config.app.reduceTransparency = true;
+    config.app.tray = false;
     config.app.closeToTray = false;
     config.tgws.port = 32144;
     await invoke('config_set', { config });
@@ -209,6 +210,7 @@ try {
     assert.equal((await invoke('app_info')).version, expected);
     const after = await invoke('config_get');
     assert.equal(after.app.reduceTransparency, true);
+    assert.equal(after.app.tray, false);
     assert.equal(after.tgws.port, 32144);
     assert(after.zapret.managedSites.some(site => site.domain === 'example.net'));
     const upToDate = await invoke('app_update_check');
