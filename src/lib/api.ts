@@ -26,6 +26,17 @@ export interface DiscordDiagnostics {
   mtu: number[];
   vpn: boolean;
 }
+export interface TargetDiagnostics {
+  checkedAt: number;
+  method: string;
+  checks: {
+    stage: string;
+    result: 'ok' | 'partial' | 'failed' | 'skipped' | 'manual';
+    message: string;
+    elapsedMs: number | null;
+  }[];
+}
+
 export interface ManagedSite { name?: string | null; domain: string; enabled: boolean; strategy: string | null }
 export interface ZapretConflict {
   label: string;
@@ -189,7 +200,7 @@ export const api = {
 
   zapretStart: () => call<CoreStatus>('zapret_start'),
   zapretConflicts: () => call<{ conflicts: ZapretConflict[] }>('zapret_conflict_scan', undefined, { conflicts: [] }),
-  resolveZapretConflict: (token: string, remember: boolean) => call<CoreStatus>('zapret_conflict_resolve', { token, remember }),
+  resolveZapretConflict: (token: string) => call<CoreStatus>('zapret_conflict_resolve', { token }),
   forgetZapretPermissions: () => call<void>('zapret_conflict_forget'),
   zapretStop: () => call<CoreStatus>('zapret_stop'),
   zapretRestart: () => call<CoreStatus>('zapret_restart'),
@@ -214,6 +225,7 @@ export const api = {
   releases: () => call<{releases: Release[]; error: string | null}>('updates_zapret_releases', undefined, { releases: [], error: null }),
   siteDomain: (input: string) => call<string>('managed_site_domain', { input }),
   addSite: (input: string) => call<{ domain: string; profile: string | null; state: 'active' | 'stopped' | 'needs_test' }>('managed_site_add', { input }),
+  diagnoseTarget: (input: string, service?: string) => call<TargetDiagnostics>('managed_target_diagnostics', { input, service: service ?? null }),
   checkSite: (input: string) => call<boolean>('managed_site_check', { input }),
   saveSites: (revision: number, sites: ManagedSite[], services: string[]) => call<{ revision: number; restarted: boolean }>('managed_sites_save', { revision, sites, services }),
   installZapret: (tag: string) => call<{ version: string; strategies: number }>('updates_zapret_install', { tag }),

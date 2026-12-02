@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VELIORA App",
   "mainBinaryName": "VELIORA",
-  "version": "2.2.11",
+  "version": "2.2.12",
   "identifier": "app.veliora.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -63,6 +63,7 @@
     "resources": {
       "installer/vc-runtime/": "tdlib/",
       "components/": "components/",
+      "../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
       "../node_modules/@prebuilt-tdlib/win32-x64/tdjson.dll": "tdlib/tdjson.dll",
       "../node_modules/@prebuilt-tdlib/win32-x64/LICENSE": "tdlib/LICENSE-package.txt",
       "licenses/TDLib.txt": "tdlib/LICENSE-TDLib.txt"

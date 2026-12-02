@@ -6,7 +6,6 @@ use windows_sys::Win32::System::Services::{SERVICE_ACCEPT_STOP, SERVICE_RUNNING,
 
 const IMAGES: &[&str] = &["winws.exe", "winws2.exe", "winws64.exe", "goodbyedpi.exe", "zapret.exe"];
 const DRIVERS: &[&str] = &["WinDivert", "WinDivert14", "WinDivert64"];
-const MAX_APPROVALS: usize = 32;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,29 +118,12 @@ fn approval_path() -> PathBuf {
     win::program_data().join("zapret-service-approvals.json")
 }
 
-fn approvals() -> Vec<String> {
-    std::fs::File::open(approval_path()).ok().and_then(|f| serde_json::from_reader(f.take(8192)).ok()).unwrap_or_default()
-}
-
-pub fn resolve(token: &str, remember: bool) -> Result<(), String> {
+pub fn resolve(token: &str) -> Result<(), String> {
     zapret::protect_runtime()?;
     let item = scan(None, true).into_iter().find(|item| item.token.as_deref() == Some(token))
         .ok_or("Состояние программы изменилось. Проверьте конфликт ещё раз.")?;
     let action = item.action.ok_or("Не удалось подтвердить владельца службы.")?;
     win::stop_verified_service(&action.service)?;
-    if remember {
-        let mut allowed = approvals();
-        if !allowed.contains(&action.identity) {
-            allowed.push(action.identity);
-            if allowed.len() > MAX_APPROVALS { allowed.remove(0); }
-            let path = approval_path();
-            let temp = path.with_extension("new");
-            let bytes = serde_json::to_vec(&allowed).map_err(|e| e.to_string())?;
-            if let Err(error) = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &path)) {
-                logs::warn("zapret", format!("Служба остановлена, но разрешение не сохранено: {error}"));
-            }
-        }
-    }
     logs::info("zapret", format!("Служба «{}» остановлена через Windows.", item.label));
     Ok(())
 }
@@ -155,50 +137,9 @@ pub fn forget() -> Result<(), String> {
     }
 }
 
-pub fn has_approvals() -> bool { approval_path().is_file() }
-
-pub fn resolve_approved() -> Result<bool, String> {
-    zapret::protect_runtime()?;
-    let allowed = approvals();
-    let items = scan(None, true);
-    if !all_approved(&items, &allowed) {
-        return Ok(false);
-    }
-    for item in items {
-        let action = item.action.ok_or("Не удалось подтвердить владельца службы.")?;
-        win::stop_verified_service(&action.service)?;
-        logs::info("zapret", format!("Применено разрешение на остановку «{}».", item.label));
-    }
-    Ok(true)
-}
-
-fn all_approved(items: &[Conflict], allowed: &[String]) -> bool {
-    !items.is_empty() && items.iter().all(|item| {
-        item.action.as_ref().is_some_and(|action| allowed.contains(&action.identity))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn remembered_permission_is_limited_to_verified_identity() {
-        let mut item = Conflict {
-            label: "Fixture".into(), image: "winws.exe".into(), path: None, pid: 4321,
-            confirmed: true, signature_verified: None, token: None, action: None,
-        };
-        assert!(!all_approved(std::slice::from_ref(&item), &["known".into()]));
-        item.action = Some(StopAction {
-            identity: "known".into(),
-            service: win::ServiceInfo {
-                name: "Fixture".into(), display: "Fixture".into(), state: 4, start_type: 3,
-                binary: "fixture".into(), account: "fixture".into(), pid: 4321, kind: 16, accepted: 1,
-            },
-        });
-        assert!(!all_approved(std::slice::from_ref(&item), &[]));
-        assert!(!all_approved(std::slice::from_ref(&item), &["changed".into()]));
-        assert!(all_approved(std::slice::from_ref(&item), &["known".into()]));
-    }
 
     #[test]
     fn only_unambiguous_absolute_service_executables_are_accepted() {

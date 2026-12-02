@@ -9,7 +9,8 @@ use std::{
 use parking_lot::Mutex;
 use serde::Serialize;
 use tauri::{ipc::Channel, AppHandle, Manager, State};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
+use tokio::sync::oneshot;
 
 const RELEASE_PATH: &str = "/gercikdaniil6-stack/VELIORA/releases/download/";
 const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
@@ -18,12 +19,14 @@ const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
 pub struct AppUpdater {
     available: Mutex<Option<Update>>,
     busy: AtomicBool,
+    cancel_download: Mutex<Option<oneshot::Sender<()>>>,
 }
 
-struct Operation<'a>(&'a AtomicBool);
+struct Operation<'a>(&'a AppUpdater);
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.cancel_download.lock().take();
+        self.0.busy.store(false, Ordering::Release);
     }
 }
 
@@ -31,8 +34,29 @@ impl AppUpdater {
     fn begin(&self) -> Result<Operation<'_>, String> {
         self.busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Operation(&self.busy))
+            .map(|_| Operation(self))
             .map_err(|_| "Операция обновления уже выполняется.".into())
+    }
+
+    fn start_download(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        *self.cancel_download.lock() = Some(sender);
+        receiver
+    }
+
+    fn cancel(&self) -> bool {
+        self.cancel_download
+            .lock()
+            .take()
+            .is_some_and(|sender| sender.send(()).is_ok())
+    }
+
+    fn finish_download(&self) -> Result<(), &'static str> {
+        self.cancel_download
+            .lock()
+            .take()
+            .map(|_| ())
+            .ok_or("Загрузка отменена.")
     }
 }
 
@@ -104,12 +128,30 @@ fn download_client() -> Result<reqwest::Client, String> {
         .map_err(|_| "Не удалось подготовить загрузку.".into())
 }
 
+fn check_message(error: UpdaterError) -> &'static str {
+    match error {
+        UpdaterError::ReleaseNotFound => "GitHub не вернул данные стабильного выпуска. Откройте список выпусков и повторите проверку позже.",
+        UpdaterError::Reqwest(error) if error.is_timeout() => "GitHub не ответил вовремя. Повторите проверку позже.",
+        UpdaterError::Reqwest(error) if error.is_connect() => "Не удалось подключиться к GitHub. Проверьте интернет и системный прокси.",
+        UpdaterError::Serialization(_) | UpdaterError::Semver(_) | UpdaterError::UrlParse(_) |
+        UpdaterError::TargetNotFound(_) | UpdaterError::TargetsNotFound(_) =>
+            "В GitHub Releases опубликованы некорректные данные обновления для этой версии Windows.",
+        _ => "Не удалось проверить обновление. Повторите попытку позже.",
+    }
+}
+
+#[tauri::command]
+pub fn app_update_cancel(state: State<'_, AppUpdater>) -> bool {
+    state.cancel()
+}
+
 #[tauri::command]
 pub async fn app_update_check(
     app: AppHandle,
     state: State<'_, AppUpdater>,
 ) -> Result<CheckResult, String> {
     let _op = state.begin()?;
+    state.available.lock().take();
     let latest = Arc::new(Mutex::new(None));
     let version = latest.clone();
     let available = app
@@ -126,9 +168,7 @@ pub async fn app_update_check(
         .map_err(|_| "Не удалось запустить проверку обновлений.")?
         .check()
         .await
-        .map_err(|_| {
-            "Не удалось получить данные обновления с GitHub. Проверьте сеть и попробуйте позже."
-        })?;
+        .map_err(check_message)?;
     if let Some(update) = &available {
         if !release_asset(&update.download_url, &update.version) {
             return Err("В релизе указан недопустимый адрес установщика.".into());
@@ -166,6 +206,62 @@ pub async fn app_update_install(
     if !release_asset(&update.download_url, &update.version) {
         return Err("В релизе указан недопустимый адрес установщика.".into());
     }
+    let cancel = state.start_download();
+    let _ = progress.send(Progress {
+        downloaded: 0,
+        total: None,
+        installing: false,
+    });
+    let bytes = tokio::select! {
+        biased;
+        _ = cancel => return Err("Загрузка отменена.".into()),
+        result = download(&update, &progress) => result?,
+    };
+    state.finish_download()?;
+    let download_size = bytes.len() as u64;
+    let _ = progress.send(Progress {
+        downloaded: download_size,
+        total: Some(download_size),
+        installing: true,
+    });
+    crate::blocking(move || {
+        update.verify(&bytes).map_err(|_| "Подпись установщика недействительна. Установка отменена.".to_owned())?;
+        let core = app.state::<crate::AppState>();
+        let _maintenance = core.network.operation.try_lock()
+            .ok_or("Дождитесь завершения обслуживания сетевых компонентов.")?;
+        if core.tester.is_running() || core.network.quitting.load(Ordering::SeqCst) {
+            return Err("Дождитесь завершения тестирования или перезапустите VELIORA.".into());
+        }
+        // Quiesce only after download and verification. Do not launch an installer
+        // while VELIORA still owns the user's Windows proxy settings.
+        core.network.quitting.store(true, Ordering::SeqCst);
+        let restore = crate::restore_proxy(&app, &mut core.network.proxy.lock());
+        if let Err(error) = restore {
+            core.network.quitting.store(false, Ordering::SeqCst);
+            return Err(format!("Не удалось восстановить системный прокси: {error}"));
+        }
+        // Windows exits the process on successful handoff. Leave the catalog worker
+        // available if ShellExecute fails or elevation is cancelled before launch.
+        let stop = || core.network.stop_owned();
+        let stopped = if let Some(catalog) = app.try_state::<Arc<crate::catalog::Catalog>>() {
+            tauri::async_runtime::block_on(catalog.with_relay_stopped(&app, stop)).and_then(|result| result)
+        } else { stop() };
+        if let Err(error) = stopped {
+            core.network.quitting.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+        match update.install(bytes) {
+            Ok(()) => Ok(()), // On Windows the plugin exits after launching NSIS.
+            Err(error) => {
+                crate::logs::warn("app", format!("Не удалось запустить установщик VELIORA: {error}"));
+                core.network.quitting.store(false, Ordering::SeqCst);
+                Err("Windows не запустила установщик. Проверьте, разрешили ли вы запрос Windows, и повторите попытку. Текущая версия остаётся установленной.".into())
+            }
+        }
+    }).await
+}
+
+async fn download(update: &Update, progress: &Channel<Progress>) -> Result<Vec<u8>, String> {
     let client = download_client()?;
     let mut response = client
         .get(update.download_url.clone())
@@ -206,42 +302,28 @@ pub async fn app_update_install(
     if bytes.is_empty() || total.is_some_and(|size| size != bytes.len() as u64) {
         return Err("Получен неполный установщик. Повторите загрузку.".into());
     }
-    let download_size = bytes.len() as u64;
-    crate::blocking(move || {
-        update.verify(&bytes).map_err(|_| "Подпись установщика недействительна. Установка отменена.".to_owned())?;
-        let core = app.state::<crate::AppState>();
-        let _maintenance = core.network_maintenance.try_lock()
-            .ok_or("Дождитесь завершения обслуживания сетевых компонентов.")?;
-        if core.tester.is_running() || core.quitting.load(Ordering::SeqCst) {
-            return Err("Дождитесь завершения тестирования или перезапустите VELIORA.".into());
-        }
-        // Quiesce only after download and verification. Do not launch an installer
-        // while VELIORA still owns the user's Windows proxy settings.
-        core.quitting.store(true, Ordering::SeqCst);
-        let restore = crate::restore_proxy(&app, &mut core.snapshot.lock());
-        if let Err(error) = restore {
-            core.quitting.store(false, Ordering::SeqCst);
-            return Err(format!("Не удалось восстановить системный прокси: {error}"));
-        }
-        let _ = progress.send(Progress { downloaded: download_size, total: Some(download_size), installing: true });
-        // Windows exits the process on successful handoff. Leave the catalog worker
-        // available if ShellExecute fails or elevation is cancelled before launch.
-        crate::tgws::stop(&core.tgws);
-        crate::zapret::stop(&core.zapret);
-        match update.install(bytes) {
-            Ok(()) => Ok(()), // On Windows the plugin exits after launching NSIS.
-            Err(error) => {
-                crate::logs::warn("app", format!("Не удалось запустить установщик VELIORA: {error}"));
-                core.quitting.store(false, Ordering::SeqCst);
-                Err("Windows не запустила установщик. Проверьте, разрешили ли вы запрос Windows, и повторите попытку. Текущая версия остаётся установленной.".into())
-            }
-        }
-    }).await
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn download_cancels_once_and_cannot_cancel_install_handoff() {
+        let state = AppUpdater::default();
+        let operation = state.begin().unwrap();
+        let mut cancel = state.start_download();
+        assert!(state.cancel());
+        assert_eq!(cancel.try_recv(), Ok(()));
+        assert!(state.finish_download().is_err());
+        assert!(!state.cancel());
+        drop(operation);
+        let _operation = state.begin().unwrap();
+        let _cancel = state.start_download();
+        assert_eq!(state.finish_download(), Ok(()));
+        assert!(!state.cancel());
+    }
+
     #[test]
     fn only_official_versioned_installers() {
         let url = |s: &str| reqwest::Url::parse(s).unwrap();

@@ -85,6 +85,7 @@ pub struct Catalog {
     db: Mutex<R<Connection>>,
     run: Mutex<Activity>,
     stop: AtomicBool,
+    stop_signal: tokio::sync::Notify,
 }
 impl Catalog {
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> R<T>) -> R<T> {
@@ -103,6 +104,7 @@ impl Catalog {
             active: Default::default(),
             status: Default::default(),
             stop: AtomicBool::new(false),
+            stop_signal: Default::default(),
         });
         let worker = Arc::clone(&catalog);
         let dll = resources.join("tdlib/tdjson.dll");
@@ -119,7 +121,8 @@ impl Catalog {
         catalog
     }
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self.stop_signal.notify_one();
     }
     fn probe(&self, tester: &mut probe::Tester, id: i64, through_local: bool) -> R<()> {
         let ep = self.with(|c| db::endpoint(c, id))?;
@@ -405,10 +408,12 @@ impl Catalog {
             }
             r.handoff = Some((id, tx));
         }
-        let target = tokio::time::timeout(Duration::from_secs(120), rx)
-            .await
-            .map_err(|_| "Подбор занял слишком много времени.")?
-            .map_err(|_| "Подбор прерван.")??;
+        let target = tokio::select! {
+            _ = self.stop_signal.notified() => return Err("Приложение завершает работу.".into()),
+            target = tokio::time::timeout(Duration::from_secs(120), rx) => target
+                .map_err(|_| "Подбор занял слишком много времени.")?
+                .map_err(|_| "Подбор прерван.")??,
+        };
         if self.stop.load(Ordering::Relaxed) {
             return Err("Приложение завершает работу.".into());
         }
@@ -468,15 +473,30 @@ impl Catalog {
     }
     pub async fn with_relay_stopped<T>(&self, app: &AppHandle, op: impl FnOnce() -> T) -> R<T> {
         let mut active = self.active.try_lock().map_err(|_| "Подождите окончания переключения Telegram.")?;
+        self.close_relay(app, &mut active).await;
+        Ok(op())
+    }
+
+    pub async fn shutdown(&self, app: &AppHandle) -> R<()> {
+        self.stop();
+        let mut active = tokio::time::timeout(Duration::from_secs(5), self.active.lock())
+            .await.map_err(|_| "Не удалось дождаться переключения Telegram.")?;
+        self.close_relay(app, &mut active).await;
+        Ok(())
+    }
+
+    async fn close_relay(&self, app: &AppHandle, active: &mut Option<ActiveProxy>) {
         if let Some(proxy) = active.take() {
             self.publish(app, CoreStatus { state: "stopping", ..self.status() });
             proxy.relay.close().await;
         }
         self.publish(app, CoreStatus::default());
-        Ok(op())
     }
 
     pub async fn power(&self, app: &AppHandle, on: bool, id: i64) -> R<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("Приложение завершает работу.".into());
+        }
         let mut active = self
             .active
             .try_lock()
@@ -674,6 +694,7 @@ mod live {
             status: Default::default(),
             run: Default::default(),
             stop: AtomicBool::new(false),
+            stop_signal: Default::default(),
         };
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -751,6 +772,7 @@ mod live {
                 status: Default::default(),
                 run: Default::default(),
                 stop: AtomicBool::new(false),
+            stop_signal: Default::default(),
             };
             let upstream = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -820,6 +842,7 @@ mod live {
             status: Default::default(),
             run: Default::default(),
             stop: AtomicBool::new(false),
+            stop_signal: Default::default(),
         });
         let dll = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../node_modules/@prebuilt-tdlib/win32-x64/tdjson.dll")

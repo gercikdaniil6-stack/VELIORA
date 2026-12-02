@@ -25,8 +25,8 @@ export function usePresence(open: boolean, ms = 220) {
   return { mounted, leaving };
 }
 
-export function Modal({ open, onClose, title, lead, children, foot, wide }: {
-  open: boolean; onClose: () => void; title: string; lead?: ReactNode; children?: ReactNode; foot?: ReactNode; wide?: boolean;
+export function Modal({ open, onClose, title, lead, children, foot, wide, className }: {
+  open: boolean; onClose: () => void; title: string; lead?: ReactNode; children?: ReactNode; foot?: ReactNode; wide?: boolean; className?: string;
 }) {
   const { mounted, leaving } = usePresence(open);
   useEffect(() => {
@@ -38,7 +38,7 @@ export function Modal({ open, onClose, title, lead, children, foot, wide }: {
   if (!mounted) return null;
   return createPortal(
     <div className={`scrim${leaving ? ' is-leaving' : ''}`} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`sheet glass glass--strong${wide ? ' sheet--wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
+      <div className={['sheet glass glass--strong', wide && 'sheet--wide', className].filter(Boolean).join(' ')} role="dialog" aria-modal="true" aria-label={title}>
         <h2>{title}</h2>
         {lead && <p className="muted" style={{ margin: 0 }}>{lead}</p>}
         {children && <div className="sheet__body">{children}</div>}

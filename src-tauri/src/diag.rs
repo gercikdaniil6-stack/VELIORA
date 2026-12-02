@@ -40,7 +40,7 @@ pub struct DiagReport {
 pub struct Ctx<'a> {
     pub resources: &'a Path,
     pub tgws: &'a TgwsConfig,
-    pub tgws_pid: Option<u32>,
+    pub tgws_process: &'a crate::component::Component,
     pub own_proxy_active: bool,
     pub zapret_pid: Option<u32>,
 }
@@ -142,7 +142,7 @@ pub fn run(ctx: &Ctx) -> DiagReport {
                     "Порт доступен для запуска. Связь с Telegram здесь не проверялась."),
                 Err(_) => {
                     let pid = win::tcp_listener_owner(address);
-                    if pid.is_some() && pid == ctx.tgws_pid {
+                    if pid.is_some_and(|pid| ctx.tgws_process.owns_process(pid)) {
                         check("Локальный Telegram-прокси", "Свой слушатель",
                             "Порт слушает процесс VELIORA. Это подтверждает локальный запуск.")
                     } else if let Some(pid) = pid {

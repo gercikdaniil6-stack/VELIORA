@@ -73,6 +73,19 @@ try {
     }
     [IO.File]::WriteAllText((Join-Path $artifactDir 'latest.json'),($updater | ConvertTo-Json -Depth 5))
     [IO.File]::WriteAllText((Join-Path $artifactDir 'release-notes.md'),$body)
+    $sources = @(
+      @{name='WinDivert-source-v2.2.2.zip';uri='https://codeload.github.com/basil00/WinDivert/zip/refs/tags/v2.2.2';sha='65ec79c9e6afa99f648a3f4d1f6db794640b40d0b65bd438770ea503ee14ecb7'},
+      @{name='cygwin-3.4.10-1-src.tar.xz';uri='https://ftp.cvut.cz/mirrors/cygwin.com/x86_64/release/cygwin/cygwin-3.4.10-1-src.tar.xz';sha='ac70af0d4e644732f74946f55f7bafe010bab9b9da39a9327c3f0367f1fa43a2'}
+    )
+    foreach ($source in $sources) {
+      $dest = Join-Path $artifactDir $source.name
+      if (!(Test-Path -LiteralPath $dest) -or (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine $source.sha) {
+        Invoke-WebRequest -Uri $source.uri -OutFile $dest
+      }
+      if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine $source.sha) {
+        throw "Corresponding source hash mismatch: $($source.name)"
+      }
+    }
     "Release artifacts: $artifactDir"
   }
 } finally {

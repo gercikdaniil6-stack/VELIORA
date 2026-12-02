@@ -128,7 +128,7 @@ impl Component {
 
     /// Spawns `cmd` (already configured) and starts supervising it.
     pub fn spawn(self: &Arc<Self>, mut cmd: Command, hook: LineHook) -> Result<u32, String> {
-        if self.alive() { return Err("Предыдущий процесс ещё работает.".into()); }
+        if !self.drained() { return Err("Группа предыдущего процесса ещё не завершена.".into()); }
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let job = Arc::new(Job::new().ok_or("Windows не создала группу процессов для безопасной остановки.")?);
         let mut child = cmd.spawn().map_err(|e| match e.raw_os_error() {
@@ -209,7 +209,7 @@ impl Component {
                 }
                 let recover = !s.stopping && s.status.state == "running";
                 s.alive = false;
-                s.job = None;
+                if !s.stopping { s.job = None; }
                 s.status.pid = None;
                 let message = if s.stopping {
                     s.status.state = "stopped";
@@ -250,7 +250,16 @@ impl Component {
         self.inner.lock().alive
     }
 
-    /// Terminates the program (and everything it started) and waits for the exit.
+    pub fn owns_process(&self, pid: u32) -> bool {
+        self.inner.lock().job.as_ref().is_some_and(|job| job.contains(pid))
+    }
+
+    pub fn drained(&self) -> bool {
+        let state = self.inner.lock();
+        !state.alive && state.job.as_ref().is_none_or(|job| job.active_processes() == Some(0))
+    }
+
+    /// Stop the Job and confirm all its processes exited, including helper processes.
     pub fn kill(&self) {
         let job = {
             let mut s = self.inner.lock();
@@ -260,18 +269,14 @@ impl Component {
         let Some(job) = job else { return; };
         job.terminate();
         let deadline = Instant::now() + Duration::from_millis(2500);
-        while self.alive() && Instant::now() < deadline {
+        while !self.drained() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(40));
         }
     }
 
-    /// Marks stopped once kill() has finished (covers a swallowed exit event).
     pub fn mark_stopped(&self) {
-        {
-            let mut s = self.inner.lock();
-            if s.alive { return; }
-            s.job = None;
-        }
+        if !self.drained() { return; }
+        self.inner.lock().job = None;
         self.set_status(|st| {
             st.state = "stopped";
             st.pid = None;

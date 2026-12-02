@@ -1,8 +1,10 @@
 
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { createServer, createConnection } from 'node:net';
+import assert from 'node:assert/strict';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const exe = process.argv[2] && resolve(process.argv[2]);
@@ -47,7 +49,7 @@ function send(method, params) {
 }
 async function evaluate(expression) {
   const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.exception?.value ?? r.exceptionDetails.text);
   return r.result.value;
 }
 async function until(test, timeout = 15000) {
@@ -86,6 +88,130 @@ async function measure(label) {
   await wait(3000);
   record(label, first, sample());
 }
+const invoke = (command, args = {}) => evaluate(
+  'window.__TAURI_INTERNALS__.invoke(' + JSON.stringify(command) + ',' + JSON.stringify(args) + ')',
+);
+
+function connects(port) {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    const close = (connected) => { socket.destroy(); resolve(connected); };
+    socket.once('connect', () => close(true));
+    socket.once('error', () => close(false));
+    socket.setTimeout(800, () => close(false));
+  });
+}
+
+async function verifyNetwork(mode) {
+  assert(['check', 'crash', 'services'].includes(mode), 'Unknown VELIORA_QA_NETWORK mode');
+  const identity = await evaluate("window.__TAURI_INTERNALS__.invoke('plugin:app|identifier')");
+  assert.equal(identity, 'app.veliora.resetqa2211', 'Use the isolated QA build');
+  if (mode === 'services') {
+    const profiles = JSON.parse(readFileSync(new URL('../src/lib/network-services.json', import.meta.url), 'utf8'));
+    for (const { id: service, host: input } of profiles) {
+      const report = await invoke('managed_target_diagnostics', { service, input });
+      assert.equal(report.checks.at(-1).result, 'manual');
+      console.log(JSON.stringify({ diagnostic: input, checks: report.checks }));
+    }
+    return;
+  }
+  const previous = await invoke('config_get');
+  assert.equal(previous.app.launchAtLogin, false, 'Use a QA profile without Windows autostart');
+  const occupied = createServer((socket) => socket.destroy());
+  await new Promise((resolve, reject) => {
+    occupied.once('error', reject);
+    occupied.listen(0, '127.0.0.1', resolve);
+  });
+  const listenPort = occupied.address().port;
+  const closeListener = () => new Promise((resolve) => occupied.close(resolve));
+  let shouldRestore = true;
+  try {
+    await invoke('config_set', { config: {
+      ...previous, app: { ...previous.app, tray: false, closeToTray: false },
+      tgws: { ...previous.tgws, host: '127.0.0.1', port: listenPort, autoStart: false, workerDomain: '' },
+      zapret: { ...previous.zapret, autoStart: false },
+    } });
+    if (mode === 'check') {
+      await nav('catalog', 'Каталог обходов');
+      await until(() => evaluate('document.querySelectorAll(".manager-service").length===8'));
+      await evaluate('document.querySelector(".manager-more-services").click()');
+      await until(() => evaluate('document.querySelectorAll(".manager-service").length===16'));
+      await evaluate('document.querySelector(".manager-more-services").click()');
+      await until(() => evaluate('document.querySelectorAll(".manager-service").length===18'));
+      await evaluate('[...document.querySelectorAll(".manager-filters button")].find(b=>b.textContent==="Игры").click()');
+      await until(() => evaluate('document.querySelectorAll(".manager-service").length===3'));
+      await evaluate('document.querySelector(".manager-filters button").click()');
+      await evaluate('[...document.querySelectorAll(".manager-filters button")].find(b=>b.textContent==="Общение").click()');
+      await evaluate('document.querySelector(".manager-service button[aria-label*=Discord]").click()');
+      await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="Проверить подключение").click()');
+      await until(() => evaluate('document.body.innerText.includes("Последняя проверка")'), 25000);
+      assert(await evaluate('document.body.innerText.includes("UDP") && document.body.innerText.includes("Функции сервиса")'));
+      await wait(500);
+      assert(await evaluate('(()=>{const dialog=document.querySelector(".sheet--network"); const r=dialog.getBoundingClientRect();const foot=dialog.querySelector(".sheet__foot").getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight+1&&foot.bottom<=innerHeight+1&&dialog.scrollWidth<=dialog.clientWidth+1&&getComputedStyle(dialog).overflowY==="hidden"})()'),
+        'Diagnostics dialog and actions need to fit inside the viewport');
+      if (process.env.VELIORA_QA_SCREENSHOTS) {
+        const { data } = await send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(process.env.VELIORA_QA_SCREENSHOTS, 'veliora-network-diagnostics.png'), Buffer.from(data, 'base64'));
+      }
+      for (const [service, input] of [[null, 'example.com'], [null, 'example.invalid'], ['soundcloud', 'soundcloud.com'], ['youtube', 'www.youtube.com']]) {
+        const { method, checks, checkedAt } = await invoke('managed_target_diagnostics', { service, input });
+        assert(Number.isFinite(checkedAt) && method.includes('Прямой запрос'));
+        assert.deepEqual(checks.map((check) => check.stage), ['DNS', 'TCP', 'TLS', 'HTTPS', 'UDP', 'Функции сервиса']);
+        assert.equal(checks.at(-1).result, 'manual');
+        if (input === 'example.invalid') {
+          assert.equal(checks[0].result, 'failed');
+          assert.equal(checks[3].result, 'skipped');
+        }
+        console.log(JSON.stringify({ diagnostic: input, checks }));
+      }
+      await assert.rejects(invoke('tgws_start'), /Порт|порт/);
+      const conflict = await invoke('diag_run');
+      assert(conflict.checks.some((check) => check.name === 'Локальный Telegram-прокси' && check.status === 'Конфликт порта'));
+      assert(await connects(listenPort), 'The foreign listener must remain available');
+      await closeListener();
+      const running = await invoke('tgws_start');
+      assert.equal(running.state, 'running');
+      const own = await invoke('diag_run');
+      assert(own.checks.some((check) => check.name === 'Локальный Telegram-прокси' && check.status === 'Свой слушатель'));
+      await evaluate('document.querySelector("[data-route=settings]").click()');
+      await until(() => evaluate('document.querySelector("main h1")?.textContent==="Настройки"'));
+      await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="Сбросить…").click()');
+      await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="Сбросить").click()');
+      await until(async () => !(await connects(listenPort)), 8000);
+      await until(() => evaluate('!document.querySelector(".banner[role=status]")'), 18000);
+      const after = await invoke('config_get');
+      assert.equal(after.tgws.port, listenPort);
+      assert.equal(after.tgws.secret, previous.tgws.secret);
+      console.log('Verified occupied port, foreign listener preserved, Job-owned listener, reset and settings preservation.');
+    } else {
+      await closeListener();
+    }
+    const running = await invoke('tgws_start');
+    assert.equal(running.state, 'running');
+    assert(await connects(listenPort));
+    if (mode === 'check') {
+      await invoke('config_set', { config: { ...previous, app: { ...previous.app, tray: false, closeToTray: false } } });
+      // Keep the live child and request an actual close through the titlebar.
+      shouldRestore = false;
+      await evaluate('document.querySelector(".winbtn--close").click()').catch(() => {});
+    } else {
+      // Terminate only the QA app started by this run, leaving Windows to close its Job.
+      await invoke('config_set', { config: previous });
+      shouldRestore = false;
+      child.kill();
+    }
+    await until(async () => child.exitCode !== null || child.signalCode !== null, 8000);
+    await until(async () => !(await connects(listenPort)), 5000);
+    console.log(JSON.stringify({ lifecycle: mode, exitCode: child.exitCode, signal: child.signalCode, ownedPortClosed: true }));
+  } finally {
+    if (occupied.listening) await closeListener();
+    if (shouldRestore && child.exitCode === null) {
+      await invoke('tgws_stop').catch(() => {});
+      await invoke('config_set', { config: previous }).catch(() => {});
+    }
+  }
+}
+
 try {
   let page;
   await until(async () => {
@@ -112,7 +238,9 @@ try {
   const startup = sample();
   record('startup', { at: born, processes: [] }, startup);
   const info = await evaluate('window.__TAURI_INTERNALS__.invoke("app_info").then(({ version, admin })=>({version,admin}))');
-  if (process.env.VELIORA_QA_RESTART === '1') {
+  if (process.env.VELIORA_QA_NETWORK) {
+    await verifyNetwork(process.env.VELIORA_QA_NETWORK);
+  } else if (process.env.VELIORA_QA_RESTART === '1') {
     const config = await evaluate('window.__TAURI_INTERNALS__.invoke("config_get").then(c=>c.zapret)');
     if (!config.managedSites.some((site) => site.domain === 'example.net' && site.name === 'Проверочный сайт' && !site.enabled)) {
       throw new Error('Named site did not survive a native restart');
@@ -166,7 +294,7 @@ try {
       await click('Показать ещё');
       await until(() => evaluate('document.querySelectorAll(".manager-site").length===96'));
       await click('Готовые обходы');
-      await until(() => evaluate('document.querySelectorAll(".manager-service").length===9&&!document.querySelector(".manager-site")'));
+      await until(() => evaluate('document.querySelectorAll(".manager-service").length===8&&!document.querySelector(".manager-site")'));
       await click('Общение');
       await until(() => evaluate('document.querySelectorAll(".manager-service").length===1&&document.querySelector(".manager-service h2").textContent==="Telegram"'));
       await click('Мои сайты');
@@ -207,7 +335,15 @@ try {
       console.log(JSON.stringify({ verification: 'native catalog, 121 legacy entries, paging, validation, labels, switch, journal' }));
     }
 
-    console.log(JSON.stringify({ info, startupMs, snapshots, errors }, null, 2));
+    const tcpSamplesMs = [];
+    if (process.env.VELIORA_QA_LATENCY === '1') {
+      for (let i = 0; i < 7; i++) {
+        const sample = await invoke('probe_latency', { host: 'example.com', port: 443 }).catch(() => null);
+        tcpSamplesMs.push(sample);
+        await wait(100);
+      }
+    }
+    console.log(JSON.stringify({ info, startupMs, snapshots, errors, tcpSamplesMs }, null, 2));
   }
 } finally {
   if (ws?.readyState === WebSocket.OPEN) {

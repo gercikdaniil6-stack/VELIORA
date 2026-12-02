@@ -241,6 +241,33 @@ impl Job {
         unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) != 0 }
     }
 
+    pub fn contains(&self, pid: u32) -> bool {
+        use windows_sys::Win32::System::{JobObjects::IsProcessInJob, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}};
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() { return false; }
+            let mut in_job = 0;
+            let ok = IsProcessInJob(process, self.0, &mut in_job);
+            CloseHandle(process);
+            ok != 0 && in_job != 0
+        }
+    }
+
+    pub fn active_processes(&self) -> Option<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0, JobObjectBasicAccountingInformation, (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32, std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.ActiveProcesses)
+    }
+
     pub fn terminate(&self) {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         unsafe {

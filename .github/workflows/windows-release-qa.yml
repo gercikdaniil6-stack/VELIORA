@@ -1,0 +1,42 @@
+name: Verify VELIORA release on Windows
+
+on:
+  push:
+    branches: ['qa/veliora-2.2.12']
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 14
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [clean, '2.2.10', '2.2.11']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Fetch and verify the release assets
+        id: assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: ./scripts/check-release-assets.ps1
+      - name: Install and verify actual VELIORA
+        if: steps.assets.outputs.skip == 'false'
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.assets.outputs.installer }}
+          VERSION: ${{ steps.assets.outputs.version }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: ./scripts/check-win-install.ps1
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.assets.outputs.skip == 'false'
+        with:
+          name: veliora-release-qa-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/veliora-qa/
+          if-no-files-found: warn

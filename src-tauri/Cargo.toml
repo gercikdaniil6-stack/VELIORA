@@ -1,6 +1,6 @@
 [package]
 name = "veliora-app"
-version = "2.2.11"
+version = "2.2.12"
 description = "VELIORA App — Telegram proxy, Zapret DPI bypass and system proxy manager"
 authors = ["VELIORA"]
 edition = "2021"
@@ -29,6 +29,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 parking_lot = "0.12"
 tokio = { version = "1", features = ["sync", "net", "time", "io-util", "macros", "rt"] }
+native-tls = "0.2"
+tokio-native-tls = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "http2", "charset", "system-proxy", "socks"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 sha2 = "0.10"

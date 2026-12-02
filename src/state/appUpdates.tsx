@@ -34,6 +34,7 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
   const [checking, setChecking] = useState(false);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [error, setError] = useState('');
   const active = useRef(false);
@@ -58,6 +59,9 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
       setOpen(Boolean(update && (manual || reminder <= Date.now())));
     } catch (cause) {
       failures.current = Math.min(failures.current + 1, 6);
+      setOffer(null);
+      setLatest(null);
+      setOpen(false);
       setError(message(cause));
     } finally {
       setChecking(false);
@@ -124,8 +128,19 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
     } finally {
       active.current = false;
       setBusy(false);
+      setCancelling(false);
     }
   };
+  const cancel = async () => {
+    setCancelling(true);
+    try {
+      if (!(await invoke<boolean>('app_update_cancel'))) setCancelling(false);
+    } catch (cause) {
+      setError(message(cause));
+      setCancelling(false);
+    }
+  };
+
   const percent = progress?.total ? Math.min(100, Math.floor(progress.downloaded * 100 / progress.total)) : undefined;
   return (
     <Context.Provider value={{ offer, checkedAt, checking, error, busy, latest, check: () => performCheck(true), show: () => setOpen(true) }}>
@@ -133,13 +148,15 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
       <Modal open={open && offer !== null} onClose={remind} title={'VELIORA ' + (offer?.version ?? '')}
         lead="Доступна новая версия приложения"
         foot={<>
-          <button className="btn btn--ghost" disabled={busy} onClick={remind}>Напомнить позже</button>
-          <button className="btn btn--primary" disabled={busy} onClick={() => void install()}>Обновить сейчас</button>
+          {busy ? <button className="btn btn--ghost" disabled={!progress || progress.installing || cancelling} onClick={() => void cancel()}>
+            {cancelling ? 'Отменяем…' : 'Отменить загрузку'}
+          </button> : <button className="btn btn--ghost" disabled={checking} onClick={remind}>Напомнить позже</button>}
+          <button className="btn btn--primary" disabled={busy || checking} onClick={() => void install()}>Обновить сейчас</button>
         </>}>
         <h3>Что изменилось</h3>
         <div className="app-update-notes">{offer?.notes || 'Описание изменений отсутствует.'}</div>
         {busy && <div className="app-update-progress" aria-live="polite">
-          <div>{progress?.installing ? 'Запускается установщик Windows…' : percent === undefined ? 'Загрузка обновления…' : 'Загрузка · ' + percent + '%'}</div>
+          <div>{progress?.installing ? 'Проверяем подпись и готовим установку…' : percent === undefined ? 'Загрузка обновления…' : 'Загрузка · ' + percent + '%'}</div>
           <progress aria-label="Загрузка обновления" max={100} value={percent} />
         </div>}
         {error && <p role="alert">{error}</p>}
@@ -154,18 +171,18 @@ export function AppUpdatesSettings() {
   if (!state) return null;
   return <section className="glass card">
     <h2>Обновления VELIORA</h2>
-    <Setting title="Проверять обновления автоматически" desc="При запуске и каждые 6 часов." checked={core.config.app.appAutoCheckUpdates}
+    <Setting title="Проверять обновления автоматически" desc="При запуске и примерно раз в 45 минут." checked={core.config.app.appAutoCheckUpdates}
       onChange={(appAutoCheckUpdates) => { void core.save(c => ({ ...c, app: { ...c.app, appAutoCheckUpdates } })); }} />
     <dl className="app-update-details">
       <dt>Текущая версия</dt><dd>{core.info?.version ?? '—'}</dd>
-      <dt>Доступная версия</dt><dd>{state.latest ?? (state.checkedAt && !state.error ? 'Обновлений нет' : '—')}</dd>
+      <dt>Последняя стабильная версия</dt><dd>{state.latest ?? (state.checkedAt && !state.error ? 'Обновлений нет' : '—')}</dd>
       <dt>Последняя успешная проверка</dt><dd>{formatDate(state.checkedAt)}</dd>
     </dl>
     <div className="app-update-actions">
       <button className="btn" onClick={() => void state.check()} disabled={state.checking || state.busy || !isTauri()}>
         {state.checking ? 'Проверяем…' : 'Проверить обновления'}
       </button>
-      {state.offer && <button className="btn btn--primary" onClick={state.show}>Посмотреть обновление</button>}
+      {state.offer && <button className="btn btn--primary" disabled={state.checking} onClick={state.show}>Посмотреть обновление</button>}
     </div>
     {state.error && <p role="alert">{state.error}</p>}
     <details>

@@ -13,17 +13,19 @@ pub struct Site {
 }
 
 pub const HOST_FILE: &str = "list-veliora-managed.txt";
-pub const PRESETS: &[(&str, &[&str])] = &[
-    ("openai", &["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"]),
-    ("anthropic", &["claude.ai", "anthropic.com"]),
-    ("gemini", &["gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com"]),
-    ("grok", &["grok.com", "x.ai"]),
-    ("telegram", &["telegram.org", "t.me"]),
-    ("soundcloud", &["soundcloud.com", "sndcdn.com"]),
-    ("twitch", &["twitch.tv", "ttvnw.net", "jtvnw.net"]),
-    ("tiktok", &["tiktok.com", "tiktokcdn.com"]),
-    ("github", &["github.com", "githubusercontent.com", "githubassets.com"]),
-];
+#[derive(Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub host: String,
+    pub domains: Vec<String>,
+    pub manual: String,
+}
+
+pub fn profiles() -> &'static [Profile] {
+    static PROFILES: std::sync::OnceLock<Vec<Profile>> = std::sync::OnceLock::new();
+    PROFILES.get_or_init(|| serde_json::from_str(include_str!("../../src/lib/network-services.json"))
+        .expect("bundled network-service profiles must be valid JSON"))
+}
 
 pub fn domain(raw: &str) -> Option<String> {
     let raw = raw.trim();
@@ -48,7 +50,7 @@ pub fn matches_domain(domain: &str, host: &str) -> bool {
 }
 
 pub fn preset(domain: &str) -> Option<&'static str> {
-    PRESETS.iter().flat_map(|(id, names)| names.iter().map(move |host| (*id, *host)))
+    profiles().iter().flat_map(|profile| profile.domains.iter().map(move |host| (profile.id.as_str(), host.as_str())))
         .filter(|(_, host)| matches_domain(domain, host))
         .max_by_key(|(_, host)| host.len())
         .map(|(id, _)| id)
@@ -60,28 +62,6 @@ pub fn single_domain(input: &str) -> Result<String, String> {
         return Err("Вставьте одну ссылку на сайт.".into());
     }
     domain(text).ok_or_else(|| "Не удалось распознать сайт. Пример: https://example.com".into())
-}
-
-/// Check a public HTTPS endpoint without forwarding the user's URL, credentials,
-/// proxy settings or redirects. Use the same addresses that were validated.
-pub async fn available(host: &str) -> bool {
-    use std::time::Duration;
-    let resolved = tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host, 443))).await;
-    let Ok(Ok(addresses)) = resolved else { return false; };
-    let addresses: Vec<_> = addresses.take(33).collect();
-    if addresses.is_empty() || addresses.len() > 32 || addresses.iter().any(|ip| !crate::catalog::public_ip(ip.ip())) {
-        return false;
-    }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(8))
-        .build();
-    let Ok(client) = client else { return false; };
-    client.get(format!("https://{host}/")).send().await
-        .is_ok_and(|response| response.status().is_success())
 }
 
 pub fn validate(sites: &[Site], presets: &[String]) -> Result<(), String> {
@@ -102,7 +82,7 @@ pub fn validate(sites: &[Site], presets: &[String]) -> Result<(), String> {
     }
     let mut seen = BTreeSet::new();
     for id in presets {
-        if !seen.insert(id) || !PRESETS.iter().any(|(key, _)| *key == id) {
+        if !seen.insert(id) || !profiles().iter().any(|profile| profile.id == *id && !profile.domains.is_empty()) {
             return Err("Неизвестный или повторяющийся сервис.".into());
         }
     }
@@ -111,8 +91,8 @@ pub fn validate(sites: &[Site], presets: &[String]) -> Result<(), String> {
 
 pub fn domains<'a>(sites: &'a [Site], presets: &[String], strategy: &str) -> BTreeSet<&'a str> {
     let mut domains = BTreeSet::new();
-    for (id, names) in PRESETS {
-        if presets.iter().any(|p| p == id) { domains.extend(names.iter().copied()); }
+    for profile in profiles() {
+        if presets.contains(&profile.id) { domains.extend(profile.domains.iter().map(String::as_str)); }
     }
     domains.extend(sites.iter().filter(|s| s.enabled && s.strategy.as_deref().is_none_or(|name| name == strategy)).map(|s| s.domain.as_str()));
     domains
@@ -129,6 +109,19 @@ pub fn write(dir: &Path, domains: &BTreeSet<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_profiles_have_unique_ids_and_public_web_names() {
+        let mut ids = BTreeSet::new();
+        for profile in profiles() {
+            assert!(ids.insert(&profile.id));
+            assert_eq!(domain(&profile.host).as_deref(), Some(profile.host.as_str()));
+            for host in &profile.domains {
+                assert_eq!(domain(host).as_deref(), Some(host.as_str()));
+            }
+        }
+        assert!(validate(&[], &["discord".into()]).is_err());
+    }
 
     #[test]
     fn normalizes_web_urls_and_rejects_credentials_ips_and_schemes() {

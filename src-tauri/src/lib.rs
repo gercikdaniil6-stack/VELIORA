@@ -8,6 +8,8 @@ mod config;
 mod diag;
 mod discord;
 mod logs;
+mod network;
+mod network_check;
 mod proxy;
 mod tester;
 mod tgws;
@@ -15,7 +17,7 @@ mod updates;
 mod win;
 mod zapret;
 
-use component::{Component, CoreStatus};
+use component::CoreStatus;
 use config::Config;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -47,39 +49,30 @@ struct TrayItems {
 
 /// Runtime state shared between the UI, the tray and shutdown.
 struct AppState {
-    /// System proxy settings that were in place before VELIORA connected.
-    snapshot: Mutex<Option<proxy::Snapshot>>,
+    network: network::Network,
     proxy_label: Mutex<Option<String>>,
     config: Mutex<Config>,
     store: OnceLock<config::Store>,
     resources: OnceLock<PathBuf>,
     data_dir: OnceLock<PathBuf>,
-    tgws: Arc<Component>,
-    zapret: Arc<Component>,
     tester: Arc<tester::Tester>,
     tray: Mutex<Option<TrayItems>>,
-    quitting: AtomicBool,
     shut_down: AtomicBool,
-    network_maintenance: Mutex<()>,
     zapret_recovery_used: AtomicBool,
 }
 
 impl AppState {
     fn new() -> Self {
         Self {
-            snapshot: Mutex::new(None),
+            network: network::Network::default(),
             proxy_label: Mutex::new(None),
             config: Mutex::new(Config::default()),
             store: OnceLock::new(),
             resources: OnceLock::new(),
             data_dir: OnceLock::new(),
-            tgws: Arc::new(Component::new("tgws")),
-            zapret: Arc::new(Component::new("zapret")),
             tester: Arc::new(tester::Tester::default()),
             tray: Mutex::new(None),
-            quitting: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
-            network_maintenance: Mutex::new(()),
             zapret_recovery_used: AtomicBool::new(false),
         }
     }
@@ -165,8 +158,9 @@ fn relaunch(app: &AppHandle, elevated: bool) -> Result<(), String> {
         std::process::Command::new(exe).args(&args).spawn().map(|_| ()).map_err(|e| e.to_string())
     };
     result?;
-    shutdown(app);
-    app.exit(0);
+    if shutdown(app) {
+        app.exit(0);
+    }
     Ok(())
 }
 
@@ -208,7 +202,7 @@ struct ConfigResult {
 async fn config_set(app: AppHandle, config: Config) -> Result<ConfigResult, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        let _maintenance = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
         let mut config = config;
         let current = st.cfg();
         config.zapret.managed_sites = current.zapret.managed_sites;
@@ -258,12 +252,12 @@ fn apply_config(app: &AppHandle, mut next: Config) -> Result<ConfigResult, Strin
     }
     let mut restart = Vec::new();
     let tg_changed = next.tgws.host != prev.tgws.host || next.tgws.port != prev.tgws.port || next.tgws.secret != prev.tgws.secret || next.tgws.worker_domain != prev.tgws.worker_domain || next.tgws.verbose != prev.tgws.verbose;
-    if tg_changed && st.tgws.alive() {
+    if tg_changed && st.network.tgws.alive() {
         restart.push("tgws");
     }
     let z = (&next.zapret, &prev.zapret);
     let zap_changed = z.0.strategy != z.1.strategy || z.0.game_filter != z.1.game_filter || z.0.game_tcp != z.1.game_tcp || z.0.game_udp != z.1.game_udp || z.0.ipset_mode != z.1.ipset_mode || z.0.fake_discord != z.1.fake_discord || z.0.fake_game != z.1.fake_game || z.0.discord_udp != z.1.discord_udp;
-    if zap_changed && st.zapret.alive() {
+    if zap_changed && st.network.zapret.alive() {
         restart.push("zapret");
     }
     let _ = app.emit("config://changed", &next);
@@ -286,36 +280,29 @@ async fn config_factory_reset(
     let reset_progress = progress.clone();
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
-        if st.tester.is_running() || st.quitting.load(Ordering::SeqCst) {
+        let _maintenance = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.tester.is_running() || st.network.quitting.load(Ordering::SeqCst) {
             return Err("Дождитесь окончания текущей операции.".into());
         }
         let _ = reset_progress.send("Останавливаем Telegram и Zapret");
         let reset = || -> Result<(), String> {
-            tgws::stop(&st.tgws);
-            zapret::stop(&st.zapret);
-            if st.tgws.alive() || st.zapret.alive() {
-                return Err("Один из процессов VELIORA ещё не завершился. Откройте диагностику и повторите сброс.".into());
-            }
+            st.network.stop_owned()?;
 
             let _ = reset_progress.send("Восстанавливаем системный прокси");
-            let mut snapshot = st.snapshot.lock();
+            let mut snapshot = st.network.proxy.lock();
             if snapshot.is_none() && snapshot_path(&app)?.try_exists().map_err(|error| error.to_string())? {
                 return Err("Сохранилась точка восстановления прокси. Перезапустите приложение и проверьте журнал.".into());
             }
             restore_proxy(&app, &mut snapshot)?;
             drop(snapshot);
 
-            let _ = reset_progress.send("Восстанавливаем настройки VELIORA");
-            let previous = st.cfg();
-            let mut fresh = Config::default();
-            fresh.app.reduce_transparency = previous.app.reduce_transparency;
-            fresh.appearance = previous.appearance;
-            fresh.zapret.managed_sites = previous.zapret.managed_sites;
-            fresh.zapret.managed_services = previous.zapret.managed_services;
-            fresh.zapret.managed_revision = previous.zapret.managed_revision;
-            apply_config(&app, fresh)?;
-            st.tester.reset();
+            let mut config = st.cfg();
+            if config.tgws.auto_start || config.zapret.auto_start {
+                let _ = reset_progress.send("Отключаем автоподключение VELIORA");
+                config.tgws.auto_start = false;
+                config.zapret.auto_start = false;
+                apply_config(&app, config)?;
+            }
             Ok(())
         };
         let result = if let Some(catalog) = app.try_state::<Arc<catalog::Catalog>>() {
@@ -372,16 +359,18 @@ fn log_ui(level: String, text: String) {
 
 #[tauri::command]
 fn core_status(state: State<'_, AppState>) -> serde_json::Value {
-    serde_json::json!({ "tgws": state.tgws.status(), "zapret": state.zapret.status() })
+    serde_json::json!({ "tgws": state.network.tgws.status(), "zapret": state.network.zapret.status() })
 }
 
 #[tauri::command]
 async fn tgws_start(app: AppHandle) -> Result<CoreStatus, String> {
     blocking(move || {
         let st = app.state::<AppState>();
+        let _operation = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
         let cfg = st.cfg().tgws;
-        tgws::start(&st.tgws, &cfg, &tgws::binary(&st.resources()))?;
-        Ok(st.tgws.status())
+        tgws::start(&st.network.tgws, &cfg, &tgws::binary(&st.resources()))?;
+        Ok(st.network.tgws.status())
     })
     .await
 }
@@ -390,8 +379,10 @@ async fn tgws_start(app: AppHandle) -> Result<CoreStatus, String> {
 async fn tgws_stop(app: AppHandle) -> Result<CoreStatus, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        tgws::stop(&st.tgws);
-        Ok(st.tgws.status())
+        let _operation = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
+        tgws::stop(&st.network.tgws);
+        Ok(st.network.tgws.status())
     })
     .await
 }
@@ -400,11 +391,13 @@ async fn tgws_stop(app: AppHandle) -> Result<CoreStatus, String> {
 async fn tgws_restart(app: AppHandle) -> Result<CoreStatus, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        tgws::stop(&st.tgws);
+        let _operation = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
+        tgws::stop(&st.network.tgws);
         std::thread::sleep(Duration::from_millis(250));
         let cfg = st.cfg().tgws;
-        tgws::start(&st.tgws, &cfg, &tgws::binary(&st.resources()))?;
-        Ok(st.tgws.status())
+        tgws::start(&st.network.tgws, &cfg, &tgws::binary(&st.resources()))?;
+        Ok(st.network.tgws.status())
     })
     .await
 }
@@ -418,12 +411,14 @@ fn tgws_link(state: State<'_, AppState>) -> String {
 async fn tgws_regenerate_secret(app: AppHandle) -> Result<String, String> {
     blocking(move || {
         let st = app.state::<AppState>();
+        let _operation = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
         let mut cfg = st.cfg();
         cfg.tgws.secret = win::random_hex(16);
         let r = apply_config(&app, cfg)?;
         if r.restart.contains(&"tgws") {
-            tgws::stop(&st.tgws);
-            tgws::start(&st.tgws, &r.config.tgws, &tgws::binary(&st.resources()))?;
+            tgws::stop(&st.network.tgws);
+            tgws::start(&st.network.tgws, &r.config.tgws, &tgws::binary(&st.resources()))?;
         }
         logs::info("tgws", "ключ и ссылка подключения изменены");
         Ok(tgws::link(&r.config.tgws))
@@ -436,32 +431,20 @@ async fn tgws_regenerate_secret(app: AppHandle) -> Result<String, String> {
 fn start_zapret(app: &AppHandle) -> Result<(), String> {
     let st = app.state::<AppState>();
     let cfg = st.cfg().zapret;
-    let mut resolved = false;
-    if cfg.auto_resolve_conflicts && !st.zapret.alive() && zapret_conflicts::has_approvals() &&
-        !zapret_conflicts::scan(None, false).is_empty() {
-        let file = cfg.strategy.as_deref().ok_or("Сначала выберите стратегию Zapret.")?;
-        let resources = st.resources();
-        zapret::prepare(&resources)?;
-        zapret::build_args(&zapret::active_dir(&resources), file, &cfg)?;
-        let _ = app.emit("zapret://maintenance", "Обнаружен конфликт Zapret. Подготавливаем подключение…");
-        resolved = zapret_conflicts::resolve_approved()?;
-    }
-    zapret::start(&st.zapret, &st.resources(), &cfg)?;
-    if resolved { let _ = app.emit("zapret://maintenance", "Конфликт устранён. VELIORA готова к работе."); }
-    Ok(())
+    zapret::start(&st.network.zapret, &st.resources(), &cfg)
 }
 
 #[tauri::command]
 async fn zapret_conflict_scan(app: AppHandle) -> zapret_conflicts::Inspection {
-    blocking(move || zapret_conflicts::inspect(app.state::<AppState>().zapret.status().pid)).await
+    blocking(move || zapret_conflicts::inspect(app.state::<AppState>().network.zapret.status().pid)).await
 }
 
 #[tauri::command]
-async fn zapret_conflict_resolve(app: AppHandle, token: String, remember: bool) -> Result<CoreStatus, String> {
+async fn zapret_conflict_resolve(app: AppHandle, token: String) -> Result<CoreStatus, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Другая операция Zapret уже выполняется.")?;
-        if st.tester.is_running() || st.zapret.alive() || st.quitting.load(Ordering::SeqCst) {
+        let _maintenance = st.network.operation.try_lock().ok_or("Другая операция Zapret уже выполняется.")?;
+        if st.tester.is_running() || st.network.zapret.alive() || st.network.quitting.load(Ordering::SeqCst) {
             return Err("Состояние Zapret изменилось. Выполните проверку повторно.".into());
         }
         let cfg = st.cfg().zapret;
@@ -470,11 +453,11 @@ async fn zapret_conflict_resolve(app: AppHandle, token: String, remember: bool) 
         zapret::prepare(&resources)?;
         zapret::build_args(&zapret::active_dir(&resources), file, &cfg)?;
         let _ = app.emit("zapret://maintenance", "Обнаружен конфликт Zapret. Подготавливаем подключение…");
-        zapret_conflicts::resolve(&token, remember)?;
+        zapret_conflicts::resolve(&token)?;
         st.zapret_recovery_used.store(false, Ordering::SeqCst);
         start_zapret(&app)?;
         let _ = app.emit("zapret://maintenance", "Конфликт устранён. VELIORA готова к работе.");
-        Ok(st.zapret.status())
+        Ok(st.network.zapret.status())
     }).await
 }
 
@@ -482,14 +465,14 @@ async fn zapret_conflict_resolve(app: AppHandle, token: String, remember: bool) 
 async fn zapret_conflict_forget(app: AppHandle) -> Result<(), String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Другая операция Zapret уже выполняется.")?;
+        let _maintenance = st.network.operation.try_lock().ok_or("Другая операция Zapret уже выполняется.")?;
         zapret_conflicts::forget()
     }).await
 }
 
 pub(crate) fn recover_zapret(app: &AppHandle, generation: u64) {
     let st = app.state::<AppState>();
-    if !st.cfg().zapret.auto_resolve_conflicts || st.quitting.load(Ordering::SeqCst) { return; }
+    if !st.cfg().zapret.auto_resolve_conflicts || st.network.quitting.load(Ordering::SeqCst) { return; }
     if st.zapret_recovery_used.swap(true, Ordering::SeqCst) {
         let _ = app.emit("zapret://maintenance", "Zapret завершился повторно. Автовосстановление остановлено.");
         return;
@@ -498,12 +481,12 @@ pub(crate) fn recover_zapret(app: &AppHandle, generation: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(700));
         let st = app.state::<AppState>();
-        let Some(_guard) = st.network_maintenance.try_lock() else { return; };
-        if st.quitting.load(Ordering::SeqCst) || st.tester.is_running() ||
-            !st.cfg().zapret.auto_resolve_conflicts || !st.zapret.current_crash(generation) { return; }
+        let Some(_guard) = st.network.operation.try_lock() else { return; };
+        if st.network.quitting.load(Ordering::SeqCst) || st.tester.is_running() ||
+            !st.cfg().zapret.auto_resolve_conflicts || !st.network.zapret.current_crash(generation) { return; }
         let _ = app.emit("zapret://maintenance", "Zapret неожиданно завершился. Восстанавливаем подключение…");
         let cfg = st.cfg().zapret;
-        match zapret::start(&st.zapret, &st.resources(), &cfg) {
+        match zapret::start(&st.network.zapret, &st.resources(), &cfg) {
             Ok(()) => { let _ = app.emit("zapret://maintenance", "Работа Zapret восстановлена."); }
             Err(error) => {
                 logs::warn("zapret", format!("Автовосстановление завершилось ошибкой: {error}"));
@@ -517,14 +500,14 @@ pub(crate) fn recover_zapret(app: &AppHandle, generation: u64) {
 async fn zapret_start(app: AppHandle) -> Result<CoreStatus, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
-        if st.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
+        let _maintenance = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
         if st.tester.is_running() {
             return Err("Идёт тестирование стратегий — дождитесь окончания.".into());
         }
         st.zapret_recovery_used.store(false, Ordering::SeqCst);
         start_zapret(&app)?;
-        Ok(st.zapret.status())
+        Ok(st.network.zapret.status())
     })
     .await
 }
@@ -533,12 +516,12 @@ async fn zapret_start(app: AppHandle) -> Result<CoreStatus, String> {
 async fn zapret_stop(app: AppHandle) -> Result<CoreStatus, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        let _maintenance = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
         if st.tester.is_running() {
             return Err("Идёт тестирование стратегий — дождитесь окончания.".into());
         }
-        zapret::stop(&st.zapret);
-        Ok(st.zapret.status())
+        zapret::stop(&st.network.zapret);
+        Ok(st.network.zapret.status())
     })
     .await
 }
@@ -547,16 +530,16 @@ async fn zapret_stop(app: AppHandle) -> Result<CoreStatus, String> {
 async fn zapret_restart(app: AppHandle) -> Result<CoreStatus, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
-        if st.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
+        let _maintenance = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
         if st.tester.is_running() {
             return Err("Идёт тестирование стратегий — дождитесь окончания.".into());
         }
-        zapret::stop(&st.zapret);
+        zapret::stop(&st.network.zapret);
         std::thread::sleep(Duration::from_millis(400));
         let cfg = st.cfg().zapret;
-        zapret::start(&st.zapret, &st.resources(), &cfg)?;
-        Ok(st.zapret.status())
+        zapret::start(&st.network.zapret, &st.resources(), &cfg)?;
+        Ok(st.network.zapret.status())
     })
     .await
 }
@@ -658,9 +641,9 @@ async fn discord_clear_cache() -> zapret::DiscordCacheResult {
 async fn tester_run(app: AppHandle) -> Result<(), String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
-        if st.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
-        tester::run(app.clone(), st.tester.clone(), st.zapret.clone(), st.resources(), st.cfg().zapret)
+        let _maintenance = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
+        tester::run(app.clone(), st.tester.clone(), st.network.zapret.clone(), st.resources(), st.cfg().zapret)
     })
     .await
 }
@@ -692,8 +675,8 @@ struct ManagedSaveResult {
 async fn managed_sites_save(app: AppHandle, revision: u64, sites: Vec<managed_sites::Site>, services: Vec<String>) -> Result<ManagedSaveResult, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Другая операция Zapret уже выполняется.")?;
-        if st.tester.is_running() || st.quitting.load(Ordering::SeqCst) {
+        let _maintenance = st.network.operation.try_lock().ok_or("Другая операция Zapret уже выполняется.")?;
+        if st.tester.is_running() || st.network.quitting.load(Ordering::SeqCst) {
             return Err("Дождитесь окончания текущей операции Zapret.".into());
         }
         let previous = st.cfg();
@@ -711,7 +694,7 @@ async fn managed_sites_save(app: AppHandle, revision: u64, sites: Vec<managed_si
 
 fn persist_managed_change(app: &AppHandle, previous: Config, next: Config) -> Result<ManagedSaveResult, String> {
     let st = app.state::<AppState>();
-    let running = st.zapret.alive();
+    let running = st.network.zapret.alive();
     let changed = next.zapret.strategy.as_ref().is_some_and(|file| {
         previous.zapret.strategy != next.zapret.strategy ||
         managed_sites::domains(&previous.zapret.managed_sites, &previous.zapret.managed_services, file)
@@ -720,9 +703,9 @@ fn persist_managed_change(app: &AppHandle, previous: Config, next: Config) -> Re
     if running && changed {
         let file = next.zapret.strategy.as_ref().ok_or("Нет выбранной стратегии.")?;
         zapret::build_args(&zapret::active_dir(&st.resources()), file, &next.zapret)?;
-        zapret::stop(&st.zapret);
-        if let Err(error) = zapret::start(&st.zapret, &st.resources(), &next.zapret) {
-            zapret::start(&st.zapret, &st.resources(), &previous.zapret)
+        zapret::stop(&st.network.zapret);
+        if let Err(error) = zapret::start(&st.network.zapret, &st.resources(), &next.zapret) {
+            zapret::start(&st.network.zapret, &st.resources(), &previous.zapret)
                 .map_err(|restore| format!("{error}. Восстановить предыдущий запуск не удалось: {restore}"))?;
             return Err(format!("{error}. Предыдущая конфигурация восстановлена."));
         }
@@ -730,8 +713,8 @@ fn persist_managed_change(app: &AppHandle, previous: Config, next: Config) -> Re
     let revision = next.zapret.managed_revision;
     if let Err(error) = apply_config(app, next) {
         if running && changed {
-            zapret::stop(&st.zapret);
-            zapret::start(&st.zapret, &st.resources(), &previous.zapret)
+            zapret::stop(&st.network.zapret);
+            zapret::start(&st.network.zapret, &st.resources(), &previous.zapret)
                 .map_err(|restore| format!("{error}. Восстановить предыдущий запуск не удалось: {restore}"))?;
         }
         return Err(error);
@@ -755,8 +738,8 @@ async fn managed_site_add(app: AppHandle, input: String) -> Result<ManagedSiteRe
     let domain = managed_sites::single_domain(&input)?;
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Zapret занят. Повторите чуть позже.")?;
-        if st.tester.is_running() || st.quitting.load(Ordering::SeqCst) {
+        let _maintenance = st.network.operation.try_lock().ok_or("Zapret занят. Повторите чуть позже.")?;
+        if st.tester.is_running() || st.network.quitting.load(Ordering::SeqCst) {
             return Err("Дождитесь окончания текущей операции Zapret.".into());
         }
         let previous = st.cfg();
@@ -780,7 +763,7 @@ async fn managed_site_add(app: AppHandle, input: String) -> Result<ManagedSiteRe
         let resources = st.resources();
         let dir = zapret::active_dir(&resources);
         let configured = next.zapret.strategy.clone();
-        if configured.is_none() && !st.zapret.alive() {
+        if configured.is_none() && !st.network.zapret.alive() {
             if let Some(report) = st.tester.report().filter(|r| !r.cancelled && r.vpn.is_none() &&
                 !r.system_proxy && r.bundle_version == zapret::installed_version(&resources)) {
                 next.zapret.strategy = report.best.into_iter().find(|file| {
@@ -809,7 +792,7 @@ async fn managed_site_add(app: AppHandle, input: String) -> Result<ManagedSiteRe
                 .any(|host| managed_sites::matches_domain(&domain, host))
         });
         let state = if !applies { "needs_test" }
-            else if st.zapret.status().state == "running" { "active" }
+            else if st.network.zapret.status().state == "running" { "active" }
             else { "stopped" };
         Ok(ManagedSiteResult { domain, profile, state })
     }).await
@@ -819,7 +802,7 @@ async fn managed_site_add(app: AppHandle, input: String) -> Result<ManagedSiteRe
 async fn managed_site_check(app: AppHandle, input: String) -> Result<bool, String> {
     let domain = managed_sites::single_domain(&input)?;
     let st = app.state::<AppState>();
-    let current = st.zapret.status();
+    let current = st.network.zapret.status();
     let cfg = st.cfg().zapret;
     if st.tester.is_running() || current.state != "running" || !cfg.strategy.as_ref().is_some_and(|file| {
         managed_sites::domains(&cfg.managed_sites, &cfg.managed_services, file).iter()
@@ -827,14 +810,57 @@ async fn managed_site_check(app: AppHandle, input: String) -> Result<bool, Strin
     }) {
         return Err("Включите обход для этого сайта, затем повторите проверку.".into());
     }
-    let ok = managed_sites::available(&domain).await;
-    let after = st.zapret.status();
+    let ok = network_check::available(&domain).await;
+    let after = st.network.zapret.status();
     let next = st.cfg().zapret;
     if after.state != "running" || current.pid != after.pid || current.started_at != after.started_at ||
         cfg.managed_revision != next.managed_revision || cfg.strategy != next.strategy || st.tester.is_running() {
         return Err("Настройки изменились во время проверки. Повторите её.".into());
     }
     Ok(ok)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetDiagnostics {
+    checked_at: u64,
+    method: &'static str,
+    checks: Vec<network_check::Check>,
+}
+
+#[tauri::command]
+async fn managed_target_diagnostics(
+    app: AppHandle, input: String, service: Option<String>,
+) -> Result<TargetDiagnostics, String> {
+    let domain = managed_sites::single_domain(&input)?;
+    let st = app.state::<AppState>();
+    let _check = st.network.checks.try_lock().map_err(|_| "Дождитесь окончания сетевой проверки.")?;
+    if st.tester.is_running() || st.network.quitting.load(Ordering::SeqCst) {
+        return Err("Дождитесь окончания тестирования стратегий или перезапустите VELIORA.".into());
+    }
+    let profile = match service {
+        Some(id) => Some(managed_sites::profiles().iter().find(|p| p.id == id && p.host == domain)
+            .ok_or("Сервис не соответствует проверяемому адресу.")?),
+        None => None,
+    };
+    let before = st.network.zapret.status();
+    let cfg = st.cfg().zapret;
+    let method = if before.state == "running" {
+        "Прямой запрос VELIORA при активном Zapret. Маршрут отдельного пакета не проверяется."
+    } else {
+        "Прямой запрос VELIORA без системного HTTP-прокси. Системные маршруты и VPN могут влиять на результат."
+    };
+    let checks = network_check::report(
+        &domain, profile.is_some_and(|p| p.id == "discord"), profile.map(|p| p.manual.as_str()),
+    ).await;
+    let after = st.network.zapret.status();
+    let next = st.cfg().zapret;
+    if st.network.quitting.load(Ordering::SeqCst) || st.tester.is_running() ||
+        before.state != after.state || before.pid != after.pid || before.started_at != after.started_at ||
+        cfg.managed_revision != next.managed_revision || cfg.strategy != next.strategy {
+        return Err("Состояние Zapret изменилось во время проверки. Повторите её.".into());
+    }
+    Ok(TargetDiagnostics { checked_at: win::now_ms(), method, checks })
 }
 
 // ── updates ───────────────────────────────────────────────────────────────
@@ -851,13 +877,13 @@ async fn updates_zapret_releases(app: AppHandle) -> Result<serde_json::Value, St
 async fn updates_zapret_install(app: AppHandle, tag: String) -> Result<updates::InstallResult, String> {
     blocking(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
-        if st.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
+        let _maintenance = st.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+        if st.network.quitting.load(Ordering::SeqCst) { return Err("VELIORA завершает работу.".into()); }
         if st.tester.is_running() {
             return Err("Идёт тестирование стратегий — дождитесь окончания.".into());
         }
         let cfg = st.cfg();
-        let r = updates::install_zapret(&tag, &st.resources(), &st.zapret, &cfg.zapret)?;
+        let r = updates::install_zapret(&tag, &st.resources(), &st.network.zapret, &cfg.zapret)?;
         st.tester.reset();
         Ok(r)
     })
@@ -920,10 +946,12 @@ async fn diag_run(app: AppHandle) -> diag::DiagReport {
         let st = handle.state::<AppState>();
         let res = st.resources();
         let cfg = st.cfg();
-        let own_proxy = st.snapshot.lock().is_some();
-        let zapret = st.zapret.status();
+        let own_proxy = st.network.proxy.lock().as_ref().is_some_and(|lease| {
+            proxy::snapshot().is_ok_and(|settings| lease.owns(&settings))
+        });
+        let zapret = st.network.zapret.status();
         let mut report = diag::run(&diag::Ctx {
-            resources: &res, tgws: &cfg.tgws, tgws_pid: st.tgws.status().pid,
+            resources: &res, tgws: &cfg.tgws, tgws_process: &st.network.tgws,
             own_proxy_active: own_proxy, zapret_pid: zapret.pid,
         });
         report.checks.push(match zapret.state {
@@ -1002,25 +1030,51 @@ fn proxy_status() -> Result<proxy::ProxyState, String> {
 
 #[tauri::command]
 fn proxy_connect(app: AppHandle, state: State<'_, AppState>, kind: String, host: String, port: u16, bypass: String) -> Result<ConnectResult, String> {
-    let _maintenance = state.network_maintenance.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+    let _maintenance = state.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
     let server = proxy::server_string(&kind, &host, port)?;
-    let mut snap = state.snapshot.lock();
-    if state.quitting.load(Ordering::SeqCst) {
+    let mut snap = state.network.proxy.lock();
+    if state.network.quitting.load(Ordering::SeqCst) {
         return Err("Приложение завершает работу.".into());
     }
-    if snap.is_none() {
-        if snapshot_path(&app)?.try_exists().map_err(|error| error.to_string())? {
-            return Err("Сохранилась точка восстановления системного прокси. Перезапустите VELIORA и проверьте журнал прокси.".into());
+    let current = proxy::snapshot()?;
+    let previous = match snap.as_ref() {
+        Some(lease) if lease.owns(&current) || current == lease.previous => lease.previous.clone(),
+        Some(_) => return Err("Прокси Windows изменён извне. Отключите профиль и повторите подключение.".into()),
+        None => {
+            if snapshot_path(&app)?.try_exists().map_err(|error| error.to_string())? {
+                return Err("Сохранилась точка восстановления прокси. Перезапустите VELIORA и проверьте журнал.".into());
+            }
+            current.clone()
         }
-        let previous = proxy::snapshot()?;
-        persist_snapshot(&app, Some(&previous))?;
-        *snap = Some(previous);
-    }
-    if let Err(error) = proxy::set(&server, &bypass) {
-        return match restore_proxy(&app, &mut snap) {
-            Ok(()) => Err(error),
-            Err(restore) => Err(format!("{error}. Восстановление не удалось: {restore}")),
-        };
+    };
+    let next = proxy::Snapshot::enabled(&server, &bypass);
+    let old_lease = snap.clone();
+    let transition = proxy::Lease {
+        switching_from: old_lease.as_ref().filter(|lease| lease.owns(&current)).map(|_| current.clone()),
+        previous, applied: next.clone(),
+    };
+    persist_snapshot(&app, Some(&transition))?;
+    *snap = Some(transition.clone());
+    let write = proxy::replace(&current, &next);
+    let written = matches!(&write, Ok(true));
+    let finish = write.and_then(|applied| {
+        if !applied { return Err("Настройки Windows изменились во время подключения.".into()); }
+        let lease = proxy::Lease { switching_from: None, ..transition };
+        persist_snapshot(&app, Some(&lease))?;
+        *snap = Some(lease);
+        Ok(())
+    });
+    if let Err(error) = finish {
+        // Keep the durable transition when the rollback state is uncertain.
+        let rolled_back = proxy::snapshot().and_then(|observed| {
+            if observed == current { return Ok(true); }
+            if !written || observed != next { return Ok(false); }
+            proxy::replace(&next, &current)
+        });
+        if matches!(rolled_back, Ok(true)) && persist_snapshot(&app, old_lease.as_ref()).is_ok() {
+            *snap = old_lease;
+        }
+        return Err(error);
     }
     logs::info("proxy", "системный прокси включён");
     Ok(ConnectResult { server })
@@ -1028,7 +1082,8 @@ fn proxy_connect(app: AppHandle, state: State<'_, AppState>, kind: String, host:
 
 #[tauri::command]
 fn proxy_disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    restore_proxy(&app, &mut state.snapshot.lock())?;
+    let _operation = state.network.operation.try_lock().ok_or("Выполняется обслуживание сетевых компонентов.")?;
+    restore_proxy(&app, &mut state.network.proxy.lock())?;
     Ok(())
 }
 
@@ -1037,7 +1092,7 @@ fn snapshot_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|_| "Не определена папка для сохранения прежних параметров прокси.".into())
 }
 
-fn persist_snapshot(app: &AppHandle, snap: Option<&proxy::Snapshot>) -> Result<(), String> {
+fn persist_snapshot(app: &AppHandle, snap: Option<&proxy::Lease>) -> Result<(), String> {
     use std::io::Write;
     let path = snapshot_path(app)?;
     let file_error = |error: std::io::Error| format!("Не удалось сохранить точку восстановления прокси: {error}");
@@ -1058,12 +1113,20 @@ fn persist_snapshot(app: &AppHandle, snap: Option<&proxy::Snapshot>) -> Result<(
     }
 }
 
-fn restore_proxy(app: &AppHandle, slot: &mut Option<proxy::Snapshot>) -> Result<(), String> {
-    if let Some(snap) = slot.as_ref() {
-        proxy::restore(snap)?;
+fn restore_proxy(app: &AppHandle, slot: &mut Option<proxy::Lease>) -> Result<(), String> {
+    if let Some(lease) = slot.as_ref() {
+        let current = proxy::snapshot()?;
+        if lease.owns(&current) {
+            if !proxy::replace(&current, &lease.previous)? {
+                return Err("Настройки Windows снова изменились во время восстановления.".into());
+            }
+            logs::info("proxy", "прежние настройки системного прокси восстановлены");
+        } else if current != lease.previous {
+            logs::warn("proxy", "Настройки прокси Windows изменены извне. VELIORA сохранила текущие значения.");
+        }
         persist_snapshot(app, None)?;
         *slot = None;
-        logs::info("proxy", "прежние настройки системного прокси восстановлены");
+        *app.state::<AppState>().proxy_label.lock() = None;
     }
     Ok(())
 }
@@ -1071,10 +1134,18 @@ fn restore_proxy(app: &AppHandle, slot: &mut Option<proxy::Snapshot>) -> Result<
 fn recover_after_crash(app: &AppHandle) {
     let result = (|| -> Result<(), String> {
         let state = app.state::<AppState>();
-        let mut slot = state.snapshot.lock();
+        let mut slot = state.network.proxy.lock();
         match std::fs::read(snapshot_path(app)?) {
             Ok(bytes) => {
-                *slot = Some(serde_json::from_slice(&bytes).map_err(|_| "Точка восстановления прокси повреждена.")?);
+                if let Ok(lease) = serde_json::from_slice::<proxy::Lease>(&bytes) {
+                    *slot = Some(lease);
+                } else if serde_json::from_slice::<proxy::Snapshot>(&bytes).is_ok() {
+                    let archive = snapshot_path(app)?.with_extension(format!("legacy-{}", win::now_ms()));
+                    std::fs::rename(snapshot_path(app)?, archive).map_err(|error| error.to_string())?;
+                    logs::warn("proxy", "Старая точка восстановления сохранена отдельно. Она не позволяет подтвердить владельца текущего прокси.");
+                } else {
+                    return Err("Точка восстановления прокси повреждена.".into());
+                }
                 restore_proxy(app, &mut slot)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1109,28 +1180,36 @@ fn set_tray_state(app: AppHandle, state: State<'_, AppState>, connected: bool, l
 #[tauri::command]
 async fn quit_app(app: AppHandle) {
     blocking(move || {
-        shutdown(&app);
-        app.exit(0);
+        if shutdown(&app) {
+            app.exit(0);
+        }
     })
     .await
 }
 
 // ── lifecycle ─────────────────────────────────────────────────────────────
 
-fn shutdown(app: &AppHandle) {
-    if let Some(catalog) = app.try_state::<Arc<catalog::Catalog>>() { catalog.stop(); }
+fn shutdown(app: &AppHandle) -> bool {
     let st = app.state::<AppState>();
     if st.shut_down.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
-    st.quitting.store(true, Ordering::SeqCst);
+    st.network.quitting.store(true, Ordering::SeqCst);
     st.tester.cancel();
-    tgws::stop(&st.tgws);
-    zapret::stop(&st.zapret);
-    if let Err(error) = restore_proxy(app, &mut st.snapshot.lock()) {
+    let _operation = st.network.operation.lock();
+    if let Some(catalog) = app.try_state::<Arc<catalog::Catalog>>() {
+        if let Err(error) = tauri::async_runtime::block_on(catalog.shutdown(app)) {
+            logs::warn("tgws", format!("Остановка ретранслятора: {error}"));
+        }
+    }
+    if let Err(error) = st.network.stop_owned() {
+        logs::warn("app", error);
+    }
+    if let Err(error) = restore_proxy(app, &mut st.network.proxy.lock()) {
         logs::error("proxy", format!("Ошибка восстановления при выходе: {error}"));
     }
     logs::info("app", "VELIORA App завершает работу");
+    true
 }
 
 fn show_main(app: &AppHandle) {
@@ -1167,7 +1246,7 @@ fn state_word(s: &str) -> &'static str {
 pub(crate) fn refresh_tray(app: &AppHandle) {
     let st = app.state::<AppState>();
     let tg = app.try_state::<Arc<catalog::Catalog>>().map(|c| c.status()).unwrap_or_default();
-    let zp = st.zapret.status();
+    let zp = st.network.zapret.status();
     let proxy = st.proxy_label.lock().clone();
     if let Some(items) = st.tray.lock().as_ref() {
         let visible = app.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false);
@@ -1211,22 +1290,22 @@ fn spawn_toggle(app: &AppHandle, which: &'static str) {
     std::thread::spawn(move || {
         let st = app.state::<AppState>();
         let _maintenance = if which == "zapret" {
-            let Some(guard) = st.network_maintenance.try_lock() else {
+            let Some(guard) = st.network.operation.try_lock() else {
                 logs::warn("zapret", "Дождитесь завершения текущей операции Zapret.");
                 return;
             };
-            if st.tester.is_running() || st.quitting.load(Ordering::SeqCst) { return; }
+            if st.tester.is_running() || st.network.quitting.load(Ordering::SeqCst) { return; }
             Some(guard)
         } else { None };
         let cfg = st.cfg();
         let r = match which {
-            "tgws" if st.tgws.alive() => {
-                tgws::stop(&st.tgws);
+            "tgws" if st.network.tgws.alive() => {
+                tgws::stop(&st.network.tgws);
                 Ok(())
             }
-            "tgws" => tgws::start(&st.tgws, &cfg.tgws, &tgws::binary(&st.resources())),
-            _ if st.zapret.alive() => {
-                zapret::stop(&st.zapret);
+            "tgws" => tgws::start(&st.network.tgws, &cfg.tgws, &tgws::binary(&st.resources())),
+            _ if st.network.zapret.alive() => {
+                zapret::stop(&st.network.zapret);
                 Ok(())
             }
             _ if cfg.zapret.strategy.is_none() => {
@@ -1286,8 +1365,9 @@ fn build_tray(app: &tauri::App, visible: bool) -> tauri::Result<()> {
             "quit" => {
                 let app = app.clone();
                 std::thread::spawn(move || {
-                    shutdown(&app);
-                    app.exit(0);
+                    if shutdown(&app) {
+                        app.exit(0);
+                    }
                 });
             }
             _ => {}
@@ -1306,21 +1386,21 @@ fn autostart_components(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let st = app.state::<AppState>();
-        let _maintenance = st.network_maintenance.lock();
-        if st.quitting.load(Ordering::SeqCst) { return; }
+        let _maintenance = st.network.operation.lock();
+        if st.network.quitting.load(Ordering::SeqCst) { return; }
         let res = st.resources();
         if win::is_admin() {
             if let Err(e) = zapret::prepare(&res) {
                 logs::error("zapret", format!("подготовка файлов: {e}"));
             }
         }
-        if !zapret_conflicts::scan(st.zapret.status().pid, false).is_empty() {
+        if !zapret_conflicts::scan(st.network.zapret.status().pid, false).is_empty() {
             logs::info("zapret", "Обнаружен другой сетевой процесс. Состояние будет перепроверено перед запуском Zapret.");
         }
         let cfg = st.cfg();
         if cfg.tgws.auto_start {
             logs::info("app", "автозапуск Telegram-прокси");
-            let _ = tgws::start(&st.tgws, &cfg.tgws, &tgws::binary(&res));
+            let _ = tgws::start(&st.network.tgws, &cfg.tgws, &tgws::binary(&res));
         }
         if cfg.zapret.auto_start {
             if cfg.zapret.strategy.is_some() {
@@ -1410,11 +1490,13 @@ pub fn run() {
             managed_site_domain,
             managed_site_add,
             managed_site_check,
+            managed_target_diagnostics,
             updates_zapret_releases,
             updates_zapret_install,
             updates_check,
             app_updater::app_update_check,
             app_updater::app_update_install,
+            app_updater::app_update_cancel,
             diag_run,
             diag_close_listener,
             diag_open,
@@ -1438,8 +1520,8 @@ pub fn run() {
             let _ = st.resources.set(plain_path(app.path().resource_dir().unwrap_or_default()));
             st.tester.init(&data);
             let _ = st.data_dir.set(data);
-            st.tgws.attach(&handle);
-            st.zapret.attach(&handle);
+            st.network.tgws.attach(&handle);
+            st.network.zapret.attach(&handle);
             logs::info(
                 "app",
                 format!("{APP_NAME} {} запущена{}", app.package_info().version, if win::is_admin() { " с правами администратора" } else { " без прав администратора" }),
@@ -1466,7 +1548,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let st = app.state::<AppState>();
-                if st.quitting.load(Ordering::SeqCst) {
+                if st.network.quitting.load(Ordering::SeqCst) {
                     return;
                 }
                 let prefs = st.cfg().app;
@@ -1478,15 +1560,27 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.minimize();
                 } else {
-                    shutdown(app);
+                    api.prevent_close();
+                    let handle = app.clone();
+                    std::thread::spawn(move || {
+                        if shutdown(&handle) {
+                            handle.exit(0);
+                        }
+                    });
                 }
             }
         })
         .build(tauri::generate_context!())
         .expect("failed to build VELIORA App")
         .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                shutdown(app);
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+                let handle = app.clone();
+                std::thread::spawn(move || {
+                    if shutdown(&handle) {
+                        handle.exit(0);
+                    }
+                });
             }
         });
 }

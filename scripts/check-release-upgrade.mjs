@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const [phase, executable, expected, output] = process.argv.slice(2);
+assert(process.env.GITHUB_ACTIONS === 'true', 'Use the isolated Windows release QA runner');
+assert(['clean', 'upgrade'].includes(phase) && existsSync(executable) && /^\d+\.\d+\.\d+$/.test(expected));
+mkdirSync(output, { recursive: true });
+
+const port = 9469;
+const url = 'http://127.0.0.1:' + port + '/json/list';
+const profile = mkdtempSync(join(tmpdir(), 'veliora-release-'));
+let child;
+let ws;
+let sequence = 0;
+const pending = new Map();
+
+async function poll(action, deadline, label) {
+  const end = Date.now() + deadline;
+  while (Date.now() < end) {
+    const value = await action();
+    if (value) return value;
+    await delay(65);
+  }
+  throw new Error('Timed out: ' + label);
+}
+function command(method, args = {}) {
+  const id = ++sequence;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('WebView2 command expired: ' + method));
+    }, 3500);
+    pending.set(id, { resolve, reject, timer });
+    ws.send(JSON.stringify({ id, method, params: args }));
+  });
+}
+async function evaluate(expression) {
+  const { result, exceptionDetails } = await command('Runtime.evaluate', {
+    expression, awaitPromise: true, returnByValue: true,
+  });
+  if (exceptionDetails) throw new Error(exceptionDetails.exception?.value ?? exceptionDetails.text);
+  return result.value;
+}
+const invoke = (name, args = {}) => evaluate(
+  'window.__TAURI_INTERNALS__.invoke(' + JSON.stringify(name) + ',' + JSON.stringify(args) + ')',
+);
+async function start() {
+  child = spawn(resolve(executable), ['--no-elevate'], {
+    cwd: dirname(resolve(executable)),
+    env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: profile,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port },
+  });
+  await attach();
+}
+async function attach() {
+  const page = await poll(async () => {
+    try {
+      const pages = await fetch(url, { signal: AbortSignal.timeout(1000) }).then(r => r.json());
+      return pages.find(p => p.type === 'page' && p.url.startsWith('http://tauri.localhost/'));
+    } catch { return undefined; }
+  }, 30000, 'VELIORA WebView2');
+  ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  ws.addEventListener('message', ({ data }) => {
+    const item = JSON.parse(data);
+    const waiter = pending.get(item.id);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    pending.delete(item.id);
+    if (item.error) waiter.reject(new Error(item.error.message));
+    else waiter.resolve(item.result);
+  });
+  await poll(() => evaluate('Boolean(window.__TAURI_INTERNALS__ && document.querySelector("main h1"))'), 15000, 'VELIORA home');
+}
+async function click(label) {
+  const script = '(label=>{const b=[...document.querySelectorAll("button")].find(b=>!b.disabled&&b.textContent.trim()===label);if(!b)return false;b.click();return true;})(' + JSON.stringify(label) + ')';
+  assert(await evaluate(script), 'Button unavailable: ' + label);
+}
+async function screenshot(name) {
+  const { data } = await command('Page.captureScreenshot', { format: 'png' });
+  writeFileSync(join(output, name + '.png'), Buffer.from(data, 'base64'));
+}
+async function stop() {
+  if (ws?.readyState === WebSocket.OPEN) {
+    await evaluate('void window.__TAURI_INTERNALS__.invoke("quit_app")').catch(() => {});
+    ws.close();
+  }
+  if (child?.exitCode === null && child.signalCode === null) {
+    await poll(() => child.exitCode !== null || child.signalCode !== null, 10000, 'exit of VELIORA');
+  }
+}
+async function settings() {
+  await evaluate('document.querySelector("[data-route=settings]").click()');
+  await poll(() => evaluate('document.querySelector("main h1")?.textContent === "Настройки"'), 8000, 'Settings');
+}
+async function fileVersion() {
+  const path = resolve(executable).replaceAll("'", "''");
+  const script = "(Get-Item -LiteralPath '" + path + "').VersionInfo.ProductVersion";
+  const { execFileSync } = await import('node:child_process');
+  try {
+    return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8', windowsHide: true,
+    }).trim();
+  } catch { return ''; }
+}
+
+try {
+  await start();
+  const installed = (await invoke('app_info')).version;
+  const started = Date.now();
+  if (phase === 'clean') {
+    assert.equal(installed, expected);
+    for (const route of ['catalog', 'zapret', 'telegram', 'appearance', 'logs', 'settings']) {
+      const selector = JSON.stringify('[data-route=' + route + ']');
+      assert(await evaluate('Boolean(document.querySelector(' + selector + '))'), 'Missing route: ' + route);
+      await evaluate('document.querySelector(' + selector + ').click()');
+      await delay(220);
+      assert(await evaluate('Boolean(document.querySelector("main h1")?.textContent?.trim())'), 'Empty page: ' + route);
+    }
+    const check = await invoke('managed_target_diagnostics', { input: 'example.com', service: null });
+    assert(check.checks.some(c => c.stage === 'Функции сервиса' && c.result === 'manual'));
+    await screenshot('clean-installed-' + expected);
+    console.log(JSON.stringify({ cleanInstallation: installed, navigation: 'six routes checked', elapsedMs: Date.now() - started }));
+  } else {
+    assert.notEqual(installed, expected);
+    const config = await invoke('config_get');
+    config.app.reduceTransparency = true;
+    config.tgws.port = 32144;
+    await invoke('config_set', { config });
+    await invoke('managed_site_add', { input: 'https://example.net' });
+    await poll(() => evaluate('document.querySelector("[role=dialog] h2")?.textContent === ' + JSON.stringify('VELIORA ' + expected)), 29000, 'automatic update notification from GitHub');
+    await screenshot('old-' + installed + '-offer');
+    await click('Напомнить позже');
+    await settings();
+    await click('Проверить обновления');
+    await poll(() => evaluate('document.querySelector("[role=dialog] h2")?.textContent === ' + JSON.stringify('VELIORA ' + expected)), 29000, 'manual update notification');
+    await click('Обновить сейчас');
+    const capture = await poll(async () => {
+      try { return await evaluate('document.querySelector(".app-update-progress")?.textContent'); }
+      catch { return child.exitCode !== null ? 'handoff' : undefined; }
+    }, 25000, 'download progress');
+    if (capture !== 'handoff') await screenshot('old-' + installed + '-download').catch(() => {});
+    await poll(() => child.exitCode !== null, 105000, 'old process hands off to NSIS');
+    ws.close();
+    ws = undefined;
+    child = undefined;
+    await poll(async () => (await fileVersion()).startsWith(expected), 90000, 'installed executable version');
+    let automaticallyRelaunched = true;
+    try { await attach(); }
+    catch {
+      automaticallyRelaunched = false;
+      assert(!(await fetch(url, { signal: AbortSignal.timeout(1000) }).then(() => true).catch(() => false)), 'Unexpected WebView2 state after install');
+      await start();
+    }
+    assert.equal((await invoke('app_info')).version, expected);
+    const after = await invoke('config_get');
+    assert.equal(after.app.reduceTransparency, true);
+    assert.equal(after.tgws.port, 32144);
+    assert(after.zapret.managedSites.some(site => site.domain === 'example.net'));
+    const upToDate = await invoke('app_update_check');
+    assert.equal(upToDate.latest, expected);
+    assert.equal(upToDate.offer, null);
+    await settings();
+    await screenshot('updated-' + installed + '-to-' + expected);
+    console.log(JSON.stringify({ from: installed, to: expected, automaticallyRelaunched, showedProgress: capture !== 'handoff', settingsPreserved: true }));
+  }
+} finally {
+  await stop();
+}

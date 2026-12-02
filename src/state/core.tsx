@@ -126,10 +126,10 @@ function useCoreValue() {
     return () => { void notify.then((remove) => remove()); void inspect.then((remove) => remove()); };
   }, [inspectConflict, toast]);
 
-  const resolveConflict = useCallback(async (token: string, remember: boolean) => {
+  const resolveConflict = useCallback(async (token: string) => {
     setPending((p) => ({ ...p, zapret: true }));
     try {
-      const result = await api.resolveZapretConflict(token, remember);
+      const result = await api.resolveZapretConflict(token);
       setStatus((s) => ({ ...s, zapret: result }));
       setConflict(undefined);
     } catch (e) {

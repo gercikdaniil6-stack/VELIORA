@@ -1,8 +1,7 @@
 //! Windows system proxy (WinINet, per-user) with snapshot/restore.
 //!
 //! `apply` remembers the user's previous proxy settings the first time it runs,
-//! so `restore` always returns the machine to exactly how it was before
-//! VELIORA connected — never to some hard-coded default.
+//! so a stored lease can check whether VELIORA still owns the settings before restoring.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,11 +13,34 @@ pub struct ProxyState {
     pub bypass: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     enable: Option<u32>,
     server: Option<String>,
     bypass: Option<String>,
+}
+
+/// The intended settings are persisted before touching Windows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    pub previous: Snapshot,
+    pub applied: Snapshot,
+    pub switching_from: Option<Snapshot>,
+}
+
+impl Snapshot {
+    pub fn enabled(server: &str, bypass: &str) -> Self {
+        Self { enable: Some(1), server: Some(server.into()), bypass: Some(bypass.into()) }
+    }
+}
+
+impl Lease {
+    pub fn owns(&self, current: &Snapshot) -> bool {
+        current != &self.previous &&
+            (current == &self.applied || self.switching_from.as_ref() == Some(current))
+    }
 }
 
 #[cfg(windows)]
@@ -57,40 +79,97 @@ mod imp {
     }
 
     pub fn snapshot() -> Result<Snapshot, String> {
-        let k = key(false)?;
+        read_snapshot(&key(false)?)
+    }
+
+    fn optional<T: winreg::types::FromRegValue>(key: &RegKey, name: &str) -> Result<Option<T>, String> {
+        match key.get_value(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("Не удалось прочитать {name}: {error}")),
+        }
+    }
+
+    fn read_snapshot(key: &RegKey) -> Result<Snapshot, String> {
         Ok(Snapshot {
-            enable: k.get_value::<u32, _>("ProxyEnable").ok(),
-            server: k.get_value::<String, _>("ProxyServer").ok(),
-            bypass: k.get_value::<String, _>("ProxyOverride").ok(),
+            enable: optional(key, "ProxyEnable")?,
+            server: optional(key, "ProxyServer")?,
+            bypass: optional(key, "ProxyOverride")?,
         })
     }
 
-    pub fn set(server: &str, bypass: &str) -> Result<(), String> {
-        let k = key(true)?;
-        k.set_value("ProxyServer", &server.to_string()).map_err(|e| e.to_string())?;
-        k.set_value("ProxyOverride", &bypass.to_string()).map_err(|e| e.to_string())?;
-        k.set_value("ProxyEnable", &1u32).map_err(|e| e.to_string())?;
-        notify();
+    fn write_value<T: winreg::types::ToRegValue>(key: &RegKey, name: &str, value: &Option<T>) -> std::io::Result<()> {
+        match value {
+            Some(value) => key.set_value(name, value),
+            None => match key.delete_value(name) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+        }
+    }
+
+    fn write(key: &RegKey, before: &Snapshot, next: &Snapshot, committed: &mut Snapshot) -> std::io::Result<()> {
+        if before.server != next.server {
+            write_value(key, "ProxyServer", &next.server)?;
+            committed.server.clone_from(&next.server);
+        }
+        if before.bypass != next.bypass {
+            write_value(key, "ProxyOverride", &next.bypass)?;
+            committed.bypass.clone_from(&next.bypass);
+        }
+        if before.enable != next.enable {
+            write_value(key, "ProxyEnable", &next.enable)?;
+            committed.enable = next.enable;
+        }
         Ok(())
     }
 
-    pub fn restore(s: &Snapshot) -> Result<(), String> {
-        let k = key(true)?;
-        match s.enable {
-            Some(v) => k.set_value("ProxyEnable", &v).map_err(|e| e.to_string())?,
-            None => k.set_value("ProxyEnable", &0u32).map_err(|e| e.to_string())?,
-        }
-        match &s.server {
-            Some(v) => k.set_value("ProxyServer", v).map_err(|e| e.to_string())?,
-            None => { let _ = k.delete_value("ProxyServer"); }
-        }
-        match &s.bypass {
-            Some(v) => k.set_value("ProxyOverride", v).map_err(|e| e.to_string())?,
-            None => { let _ = k.delete_value("ProxyOverride"); }
-        }
-        notify();
-        Ok(())
+    pub fn replace(expected: &Snapshot, next: &Snapshot) -> Result<bool, String> {
+        replace_values(&key(true)?, expected, next, notify)
     }
+
+    fn replace_values(k: &RegKey, expected: &Snapshot, next: &Snapshot, notify: impl Fn()) -> Result<bool, String> {
+        if read_snapshot(k)? != *expected {
+            return Ok(false);
+        }
+        let mut committed = expected.clone();
+        if let Err(error) = write(k, expected, next, &mut committed) {
+            if committed != *expected && read_snapshot(k)? == committed {
+                let mut rolled_back = committed.clone();
+                let rollback = write(k, &committed, expected, &mut rolled_back);
+                notify();
+                if let Err(rollback) = rollback {
+                    return Err(format!("Не удалось записать прокси: {error}. Ошибка отката: {rollback}"));
+                }
+            }
+            return Err(format!("Не удалось записать прокси: {error}"));
+        }
+        if expected != next { notify(); }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn registry_restore_preserves_external_settings_and_missing_values() {
+        let path = format!("Software\\VELIORA-proxy-test-{}", crate::win::random_hex(8));
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = root.create_subkey(&path).unwrap();
+        struct Cleanup(RegKey, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = self.0.delete_subkey(&self.1); }
+        }
+        let _cleanup = Cleanup(root, path);
+        let previous = read_snapshot(&key).unwrap();
+        let first = Snapshot::enabled("127.0.0.1:8000", "");
+        let external = Snapshot::enabled("127.0.0.1:9000", "localhost");
+        assert!(replace_values(&key, &previous, &first, || {}).unwrap());
+        assert!(replace_values(&key, &first, &external, || {}).unwrap());
+        assert!(!replace_values(&key, &first, &previous, || {}).unwrap());
+        assert_eq!(read_snapshot(&key).unwrap(), external);
+        assert!(replace_values(&key, &external, &previous, || {}).unwrap());
+        assert_eq!(read_snapshot(&key).unwrap(), previous);
+    }
+
 }
 
 #[cfg(not(windows))]
@@ -98,11 +177,10 @@ mod imp {
     use super::*;
     pub fn read() -> Result<ProxyState, String> { Ok(ProxyState::default()) }
     pub fn snapshot() -> Result<Snapshot, String> { Ok(Snapshot { enable: None, server: None, bypass: None }) }
-    pub fn set(_: &str, _: &str) -> Result<(), String> { Err("Системный прокси поддерживается только в Windows".into()) }
-    pub fn restore(_: &Snapshot) -> Result<(), String> { Ok(()) }
+    pub fn replace(_: &Snapshot, _: &Snapshot) -> Result<bool, String> { Err("Системный прокси поддерживается только в Windows".into()) }
 }
 
-pub use imp::{read, restore, set, snapshot};
+pub use imp::{read, replace, snapshot};
 
 /// Builds the WinINet `ProxyServer` value for a profile.
 pub fn server_string(kind: &str, host: &str, port: u16) -> Result<String, String> {
@@ -119,6 +197,21 @@ pub fn server_string(kind: &str, host: &str, port: u16) -> Result<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lease_ignores_external_changes_and_understands_restart_during_switch() {
+        let previous = Snapshot { enable: None, server: None, bypass: None };
+        let active = Snapshot::enabled("active.example:8080", "localhost");
+        let switching_from = Snapshot::enabled("old.example:8080", "localhost");
+        let lease = Lease { previous: previous.clone(), applied: active.clone(), switching_from: Some(switching_from.clone()) };
+        assert!(lease.owns(&active));
+        assert!(lease.owns(&switching_from));
+        assert!(!lease.owns(&previous));
+        assert!(!lease.owns(&Snapshot::enabled("external.example:80", "localhost")));
+        assert!(!lease.owns(&Snapshot::enabled("active.example:8080", "*.external.example")));
+        let restored: Lease = serde_json::from_slice(&serde_json::to_vec(&lease).unwrap()).unwrap();
+        assert!(restored.owns(&active));
+    }
+
     #[test]
     fn formats_server() {
         assert_eq!(server_string("http", "1.2.3.4", 8080).unwrap(), "1.2.3.4:8080");

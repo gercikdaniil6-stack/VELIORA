@@ -483,7 +483,7 @@ img { display: block; }
 .manager-site-list { display: grid; gap: 4px; }
 .manager-site {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  grid-template-columns: auto minmax(0, 1fr) repeat(4, auto);
   gap: 10px;
   align-items: center;
   padding-block: 10px;
@@ -523,8 +523,29 @@ img { display: block; }
   gap: 6px;
 }
 .manager-presets .manager-service header { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.manager-more-services { grid-column: 1 / -1; justify-self: start; }
 .manager-presets .manager-service h2 { font-size: 14px; }
 .manager-presets .manager-service__meta { font-size: 11px; }
+.sheet--network {
+  display: flex;
+  flex-direction: column;
+  width: min(680px, calc(100vw - 48px));
+  max-height: calc(100dvh - 48px);
+  overflow: hidden;
+}
+.sheet--network .sheet__body {
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  margin-top: var(--s-4);
+  scrollbar-width: thin;
+  scrollbar-color: var(--glass-border-strong) transparent;
+}
+.sheet--network .sheet__body > .stack > p { margin: 0; overflow-wrap: anywhere; }
+.sheet--network .sheet__foot { flex: none; flex-wrap: wrap; margin-top: var(--s-4); }
+.network-checks .setting { align-items: baseline; gap: var(--s-4); padding-block: var(--s-2); }
+.network-checks .muted { margin: 4px 0 0; }
+.network-checks .chip { flex: none; white-space: nowrap; }
 .managed-domain { display: block; overflow-wrap: anywhere; }
 .managed-preview p { margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 1000px) {

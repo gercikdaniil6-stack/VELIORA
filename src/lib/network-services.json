@@ -1,0 +1,228 @@
+[
+  {
+    "id": "openai",
+    "title": "ChatGPT / OpenAI",
+    "category": 1,
+    "icon": "sparkle",
+    "description": "ChatGPT и веб-сервисы OpenAI.",
+    "host": "chatgpt.com",
+    "domains": [
+      "chatgpt.com",
+      "openai.com",
+      "oaistatic.com",
+      "oaiusercontent.com"
+    ],
+    "manual": "Откройте ChatGPT, войдите и отправьте тестовое сообщение."
+  },
+  {
+    "id": "anthropic",
+    "title": "Claude / Anthropic",
+    "category": 1,
+    "icon": "sparkle",
+    "description": "Веб-интерфейс Claude и сервисы Anthropic.",
+    "host": "claude.ai",
+    "domains": [
+      "claude.ai",
+      "anthropic.com"
+    ],
+    "manual": "Откройте Claude, войдите и проверьте ответ на тестовое сообщение."
+  },
+  {
+    "id": "gemini",
+    "title": "Gemini / Google AI",
+    "category": 1,
+    "icon": "sparkle",
+    "description": "Gemini и Google AI Studio.",
+    "host": "gemini.google.com",
+    "domains": [
+      "gemini.google.com",
+      "aistudio.google.com",
+      "generativelanguage.googleapis.com"
+    ],
+    "manual": "Войдите в Gemini и проверьте ответ на тестовое сообщение."
+  },
+  {
+    "id": "grok",
+    "title": "Grok / xAI",
+    "category": 1,
+    "icon": "sparkle",
+    "description": "Веб-интерфейс Grok и сервисы xAI.",
+    "host": "grok.com",
+    "domains": [
+      "grok.com",
+      "x.ai"
+    ],
+    "manual": "Войдите в Grok и проверьте ответ на тестовое сообщение."
+  },
+  {
+    "id": "telegram",
+    "title": "Telegram",
+    "category": 2,
+    "icon": "telegram",
+    "description": "Веб-версия и ссылки Telegram.",
+    "host": "web.telegram.org",
+    "domains": [
+      "telegram.org",
+      "t.me"
+    ],
+    "manual": "Откройте Telegram Desktop и проверьте отправку, получение и повторную загрузку фото или видео. Подбор и тест MTProto находятся в разделе Telegram."
+  },
+  {
+    "id": "soundcloud",
+    "title": "SoundCloud",
+    "category": 3,
+    "icon": "bolt",
+    "description": "Домены сайта и некоторых его ресурсов.",
+    "host": "soundcloud.com",
+    "domains": [
+      "soundcloud.com",
+      "sndcdn.com"
+    ],
+    "manual": "Откройте трек в браузере, проверьте обложку, запуск звука и перемотку к середине трека."
+  },
+  {
+    "id": "twitch",
+    "title": "Twitch",
+    "category": 3,
+    "icon": "monitor",
+    "description": "Домены сайта и некоторых его ресурсов.",
+    "host": "twitch.tv",
+    "domains": [
+      "twitch.tv",
+      "ttvnw.net",
+      "jtvnw.net"
+    ],
+    "manual": "Откройте трансляцию, дождитесь видео и проверьте загрузку чата."
+  },
+  {
+    "id": "tiktok",
+    "title": "TikTok",
+    "category": 3,
+    "icon": "monitor",
+    "description": "Домены сайта и некоторых его ресурсов.",
+    "host": "tiktok.com",
+    "domains": [
+      "tiktok.com",
+      "tiktokcdn.com"
+    ],
+    "manual": "Откройте видео в браузере и проверьте запуск, звук и переход к следующему."
+  },
+  {
+    "id": "github",
+    "title": "GitHub",
+    "category": 4,
+    "icon": "terminal",
+    "description": "Репозитории, файлы и материалы GitHub.",
+    "host": "github.com",
+    "domains": [
+      "github.com",
+      "githubusercontent.com",
+      "githubassets.com"
+    ],
+    "manual": "Откройте публичный репозиторий и проверьте загрузку файла."
+  },
+  {
+    "id": "discord",
+    "title": "Discord",
+    "category": 2,
+    "icon": "globe",
+    "description": "Discord использует встроенные настройки Zapret.",
+    "host": "discord.com",
+    "domains": [],
+    "manual": "Войдите в голосовой канал со вторым участником. Проверьте голос в обе стороны и начните демонстрацию. Зритель должен увидеть движущееся видео."
+  },
+  {
+    "id": "youtube",
+    "title": "YouTube",
+    "category": 3,
+    "icon": "monitor",
+    "description": "YouTube использует встроенные настройки Zapret.",
+    "host": "www.youtube.com",
+    "domains": [],
+    "manual": "Откройте видео, дождитесь начала воспроизведения, перемотайте на середину и проверьте звук и изображение."
+  },
+  {
+    "id": "elevenlabs",
+    "title": "ElevenLabs",
+    "category": 1,
+    "icon": "sparkle",
+    "description": "Сайт и веб-интерфейс.",
+    "host": "elevenlabs.io",
+    "domains": [
+      "elevenlabs.io"
+    ],
+    "manual": "Войдите в аккаунт и проверьте генерацию и воспроизведение короткого тестового фрагмента."
+  },
+  {
+    "id": "instagram",
+    "title": "Instagram",
+    "category": 2,
+    "icon": "globe",
+    "description": "Веб-версия Instagram.",
+    "host": "www.instagram.com",
+    "domains": [
+      "instagram.com"
+    ],
+    "manual": "Откройте профиль и проверьте загрузку фото и видео."
+  },
+  {
+    "id": "whatsapp",
+    "title": "WhatsApp Web",
+    "category": 2,
+    "icon": "globe",
+    "description": "Веб-клиент WhatsApp.",
+    "host": "web.whatsapp.com",
+    "domains": [
+      "web.whatsapp.com"
+    ],
+    "manual": "Откройте WhatsApp Web, отправьте тестовое сообщение и проверьте получение. Звонки проверяйте отдельно в клиенте."
+  },
+  {
+    "id": "spotify",
+    "title": "Spotify Web",
+    "category": 3,
+    "icon": "bolt",
+    "description": "Веб-плеер Spotify.",
+    "host": "open.spotify.com",
+    "domains": [
+      "open.spotify.com"
+    ],
+    "manual": "Откройте веб-плеер, войдите, запустите трек и проверьте звук после перемотки."
+  },
+  {
+    "id": "roblox",
+    "title": "Roblox · сайт",
+    "category": 5,
+    "icon": "monitor",
+    "description": "Веб-сайт Roblox.",
+    "host": "www.roblox.com",
+    "domains": [
+      "roblox.com"
+    ],
+    "manual": "Откройте сайт Roblox. Вход в игру и сетевую сессию проверьте отдельно в клиенте."
+  },
+  {
+    "id": "steam",
+    "title": "Steam · магазин",
+    "category": 5,
+    "icon": "monitor",
+    "description": "Веб-магазин Steam.",
+    "host": "store.steampowered.com",
+    "domains": [
+      "store.steampowered.com"
+    ],
+    "manual": "Проверьте магазин в браузере. Вход, загрузки и мультиплеер проверяйте отдельно в клиенте Steam."
+  },
+  {
+    "id": "minecraft",
+    "title": "Minecraft · сайт",
+    "category": 5,
+    "icon": "monitor",
+    "description": "Официальный сайт Minecraft.",
+    "host": "www.minecraft.net",
+    "domains": [
+      "minecraft.net"
+    ],
+    "manual": "Проверьте открытие сайта. Вход в лаунчер и подключение к собственному серверу игры проверьте отдельно."
+  }
+]

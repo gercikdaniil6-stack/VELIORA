@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    net::{ToSocketAddrs, UdpSocket},
+    net::{SocketAddr, ToSocketAddrs, UdpSocket},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
@@ -86,28 +86,26 @@ pub fn apply_udp_profile(args: Vec<String>, mode: DiscordUdp) -> Result<Vec<Stri
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct UdpReport {
-    sent: u8,
-    received: u8,
-    average_ms: Option<u64>,
-    error: Option<&'static str>,
+pub(crate) struct UdpReport {
+    pub(crate) sent: u8,
+    pub(crate) received: u8,
+    pub(crate) average_ms: Option<u64>,
+    pub(crate) error: Option<&'static str>,
 }
 
 fn udp_test() -> UdpReport {
-    let mut report = UdpReport {
-        sent: 0,
-        received: 0,
-        average_ms: None,
-        error: None,
-    };
+    let error = |message| UdpReport { sent: 0, received: 0, average_ms: None, error: Some(message) };
     let Ok(mut endpoints) = ("stun.cloudflare.com", 3478).to_socket_addrs() else {
-        report.error = Some("DNS для тестового STUN недоступен");
-        return report;
+        return error("DNS для тестового STUN недоступен");
     };
-    let Some(target) = endpoints.find(|addr| addr.is_ipv4()) else {
-        report.error = Some("У тестового STUN нет адреса IPv4");
-        return report;
+    let Some(target) = endpoints.find(|addr| addr.is_ipv4() && crate::catalog::public_ip(addr.ip())) else {
+        return error("У тестового STUN нет публичного адреса IPv4");
     };
+    udp_test_at(target)
+}
+
+pub(crate) fn udp_test_at(target: SocketAddr) -> UdpReport {
+    let mut report = UdpReport { sent: 0, received: 0, average_ms: None, error: None };
     let socket = UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| {
         s.connect(target)?;
         s.set_read_timeout(Some(Duration::from_millis(900)))?;
@@ -177,8 +175,8 @@ pub async fn discord_diagnostics(app: AppHandle) -> DiscordDiagnostics {
             let udp=udp_test();
             (web.join().unwrap_or_default(),udp)
         });
-        let status=state.zapret.status();
-        let capture_confirmed=state.zapret.health()==Health::Ready;
+        let status=state.network.zapret.status();
+        let capture_confirmed=state.network.zapret.health()==Health::Ready;
         let competing=crate::zapret_conflicts::scan(status.pid, false).len();
         let mut mtu:Vec<_>=win::adapters().into_iter().filter(|adapter|adapter.up && adapter.if_type!=24).map(|a|a.mtu).collect();
         mtu.sort_unstable();mtu.dedup();
@@ -197,11 +195,11 @@ pub async fn discord_confirm_media(
     crate::blocking(move || {
         let state = app.state::<AppState>();
         let _operation = state
-            .zapret
+            .network.zapret
             .op
             .try_lock()
             .ok_or("Дождитесь переключения Zapret.")?;
-        let status = state.zapret.status();
+        let status = state.network.zapret.status();
         if state.tester.is_running()
             || status.state != "running"
             || status.started_at != Some(started_at)

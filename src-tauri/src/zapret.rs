@@ -527,9 +527,11 @@ pub fn preflight(own_pid: Option<u32>) -> Result<(), String> {
         return Err("Zapret работает только с правами администратора. Нажмите «Запросить права» или перезапустите VELIORA App.".into());
     }
     let conflicts = crate::zapret_conflicts::scan(own_pid, false);
-    if let Some(item) = conflicts.first() {
-        let reason = if item.confirmed { "WinDivert используется другой программой" } else { "Не удалось проверить другой сетевой процесс" };
-        return Err(format!("{reason}: {}. Откройте диагностику конфликта.", item.label));
+    if let Some(item) = conflicts.iter().find(|item| item.confirmed) {
+        return Err(format!("Обнаружен сторонний процесс с WinDivert: {}. Откройте диагностику конфликта.", item.label));
+    }
+    if !conflicts.is_empty() {
+        logs::warn("zapret", "Обнаружена программа с похожим именем. Конфликт не подтверждён.");
     }
     if let Some(bfe) = win::service("BFE") {
         if !bfe.running() {
@@ -572,7 +574,7 @@ pub fn start(c: &Arc<Component>, resources: &Path, cfg: &ZapretConfig) -> Result
             outcome => {
                 let tail = match outcome { Err(tail) => tail, _ => c.tail() };
                 c.kill();
-                if c.alive() {
+                if !c.drained() {
                     return Err(c.fail("Предыдущий процесс VELIORA ещё завершается. Повторите попытку позже."));
                 }
                 let filter_busy = filter_in_use(&tail);
@@ -596,7 +598,7 @@ pub fn start(c: &Arc<Component>, resources: &Path, cfg: &ZapretConfig) -> Result
 
 pub fn stop(c: &Arc<Component>) {
     let _guard = c.op.lock();
-    if c.alive() {
+    if !c.drained() {
         c.set_status(|s| s.state = "stopping");
         c.kill();
     }

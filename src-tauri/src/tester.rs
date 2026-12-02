@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 const TARGETS: [(&str, &str); 13] = [
     ("YouTube", "https://www.youtube.com"),
@@ -346,7 +346,7 @@ pub fn run(app: AppHandle, tester: Arc<Tester>, zap: Arc<Component>, resources: 
                 break;
             }
             emit(Progress { phase: "testing", current: i + 1, total, strategy: Some(s.name.clone()), message: None });
-            let result = test_one(&zap, &dir, &s.file, &cfg, &baseline);
+            let result = test_one(&zap, &dir, &s.file, &cfg, &baseline, &tester.cancel);
             logs::info("test", format!("{}: {} (открыто {}/{}, сломано {}, {} мс)", s.name, result.status, result.opened, result.blocked_total, result.broken, result.latency_ms.unwrap_or(0)));
             report.results.insert(s.file.clone(), result);
             report.tested = i + 1;
@@ -364,7 +364,7 @@ pub fn run(app: AppHandle, tester: Arc<Tester>, zap: Arc<Component>, resources: 
                     break;
                 }
                 emit(Progress { phase: "recheck", current: n + 1, total: leaders.len(), strategy: Some(file.trim_end_matches(".bat").to_string()), message: None });
-                let again = test_one(&zap, &dir, file, &cfg, &baseline);
+                let again = test_one(&zap, &dir, file, &cfg, &baseline, &tester.cancel);
                 let merged = StrategyResult {
                     status: again.status.clone(),
                     opened: first.opened.min(again.opened),
@@ -399,7 +399,9 @@ pub fn run(app: AppHandle, tester: Arc<Tester>, zap: Arc<Component>, resources: 
         report.duration_ms = started.elapsed().as_millis() as u64;
         tester.save(&report);
 
-        if was_running {
+        let state = app.state::<crate::AppState>();
+        let _operation = state.network.operation.lock();
+        if was_running && !state.network.quitting.load(Ordering::SeqCst) {
             if let Err(e) = zapret::start(&zap, &resources, &cfg) {
                 logs::warn("test", format!("не удалось вернуть Zapret после теста: {e}"));
             }
@@ -411,8 +413,11 @@ pub fn run(app: AppHandle, tester: Arc<Tester>, zap: Arc<Component>, resources: 
     Ok(())
 }
 
-fn test_one(zap: &Arc<Component>, dir: &Path, file: &str, cfg: &ZapretConfig, baseline: &[Probe]) -> StrategyResult {
+fn test_one(zap: &Arc<Component>, dir: &Path, file: &str, cfg: &ZapretConfig, baseline: &[Probe], cancel: &AtomicBool) -> StrategyResult {
     let _guard = zap.op.lock();
+    if cancel.load(Ordering::SeqCst) {
+        return StrategyResult { status: "cancelled".into(), ..Default::default() };
+    }
     let readiness = zapret::launch(zap, dir, file, cfg, true)
         .and_then(|_| zapret::wait_ready(zap, Duration::from_millis(2000)));
     let result = match readiness {

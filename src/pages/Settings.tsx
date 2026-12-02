@@ -120,8 +120,8 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
 
           <section className="glass card">
             <h2>Дополнительно</h2>
-            <Setting title="Автоматически устранять конфликты Zapret"
-              desc="Одна попытка восстановить Zapret после сбоя. Сторонние службы останавливаются автоматически только после сохранённого разрешения."
+            <Setting title="Автоматически перезапускать Zapret"
+              desc="VELIORA повторяет запуск своего процесса после сбоя."
               checked={core.config.zapret.autoResolveConflicts ?? true}
               onChange={(value) => core.save((c) => ({ ...c, zapret: { ...c.zapret, autoResolveConflicts: value } }), { quiet: true })} />
             <div className="setting">
@@ -140,7 +140,7 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
               <button className="btn" onClick={() => setConfirm('restart')}>Перезапустить</button>
             </div>
             <div className="setting">
-              <div><div className="setting__title">Полный сброс и восстановление сети</div><div className="setting__desc">Остановит подключения VELIORA и восстановит прежний системный прокси. Списки, темы и профили сохранятся.</div></div>
+              <div><div className="setting__title">Полный сброс и восстановление сети</div><div className="setting__desc">Остановит подключения VELIORA, выключит их автозапуск и восстановит системный прокси, если им управляет VELIORA.</div></div>
               <button className="btn btn--danger" disabled={Boolean(resetStage)} onClick={() => setConfirm('reset')}>Сбросить…</button>
             </div>
             <div className="setting">
@@ -153,7 +153,7 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
 
       {resetStage && <div className="banner glass" role="status"><Spinner size={16} /> {resetStage}…</div>}
       <Confirm open={confirm === 'reset'} onClose={() => setConfirm(null)} title="Выполнить полный сброс и восстановление сети?" confirm="Сбросить" danger
-        body="Подключения VELIORA остановятся. Прежний системный прокси Windows будет восстановлен из точки восстановления VELIORA. Настройки запуска и стратегии сбросятся, а для локального Telegram-прокси будет создан новый ключ." onConfirm={reset} />
+        body="Подключения и их автозапуск выключатся. VELIORA восстановит сохранённый системный прокси, если применённые ею параметры ещё действуют. Стратегии, списки и ключ Telegram сохранятся." onConfirm={reset} />
       <Confirm open={confirm === 'restart'} onClose={() => setConfirm(null)} title="Перезапустить VELIORA App?" confirm="Перезапустить"
         body="Приложение закроется и откроется снова." onConfirm={() => api.restart().catch((e) => toast.show({ tone: 'error', title: 'Не удалось перезапустить', body: e.message }))} />
     </div>
