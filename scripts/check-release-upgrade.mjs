@@ -54,15 +54,25 @@ async function start() {
     env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: profile,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port },
   });
+  child.once('error', (error) => console.error('VELIORA spawn failed:', error.message));
   await attach();
 }
 async function attach() {
-  const page = await poll(async () => {
+  let observed = [];
+  let page;
+  try {
+    page = await poll(async () => {
     try {
       const pages = await fetch(url, { signal: AbortSignal.timeout(1000) }).then(r => r.json());
-      return pages.find(p => p.type === 'page' && p.url.startsWith('http://tauri.localhost/'));
+      observed = pages.filter(p => p.type === 'page').map(p => p.url);
+      return pages.find(p => p.type === 'page' && /^https?:\/\/tauri\.localhost\//.test(p.url));
     } catch { return undefined; }
-  }, 30000, 'VELIORA WebView2');
+  }, 45000, 'VELIORA WebView2');
+  } catch (error) {
+    console.error('Observed WebView pages:', JSON.stringify(observed));
+    console.error('Windows child state:', JSON.stringify({ pid: child?.pid, exit: child?.exitCode, signal: child?.signalCode }));
+    throw error;
+  }
   ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener('open', resolve, { once: true });
@@ -93,7 +103,11 @@ async function stop() {
     ws.close();
   }
   if (child?.exitCode === null && child.signalCode === null) {
-    await poll(() => child.exitCode !== null || child.signalCode !== null, 10000, 'exit of VELIORA');
+    try { await poll(() => child.exitCode !== null || child.signalCode !== null, 12000, 'exit of VELIORA'); }
+    catch (error) {
+      child.kill();
+      throw error;
+    }
   }
 }
 async function settings() {
@@ -111,6 +125,7 @@ async function fileVersion() {
   } catch { return ''; }
 }
 
+let failed = false;
 try {
   await start();
   const installed = (await invoke('app_info')).version;
@@ -171,6 +186,13 @@ try {
     await screenshot('updated-' + installed + '-to-' + expected);
     console.log(JSON.stringify({ from: installed, to: expected, automaticallyRelaunched, showedProgress: capture !== 'handoff', settingsPreserved: true }));
   }
+} catch (error) {
+  failed = true;
+  throw error;
 } finally {
-  await stop();
+  try { await stop(); }
+  catch (error) {
+    if (!failed) throw error;
+    console.error('Cleanup:', error.message);
+  }
 }

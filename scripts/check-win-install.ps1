@@ -6,6 +6,8 @@ $application = Join-Path $folder 'VELIORA.exe'
 if (Test-Path -LiteralPath $application) { throw 'Expected a clean runner.' }
 $process = Start-Process -FilePath $env:INSTALLER -ArgumentList '/S' -Wait -PassThru
 if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $application)) { throw "Installer exit: $($process.ExitCode)" }
+$fileVersion=(Get-Item -LiteralPath $application).VersionInfo.ProductVersion
+Write-Output "NSIS installed executable version $fileVersion"
 $phase = if ($env:SCENARIO -eq 'clean') { 'clean' } else { 'upgrade' }
 node scripts/check-release-upgrade.mjs $phase $application $env:VERSION "$env:RUNNER_TEMP/veliora-qa"
 foreach ($resource in 'THIRD-PARTY-NOTICES.md','components/tgws/TgWsProxy.exe','components/zapret/bin/winws.exe','components/zapret/bin/WinDivert64.sys','tdlib/tdjson.dll','tdlib/vcruntime140.dll','tdlib/vcruntime140_1.dll','tdlib/msvcp140.dll') {
