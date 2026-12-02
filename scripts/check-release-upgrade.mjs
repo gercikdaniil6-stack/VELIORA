@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -57,7 +57,7 @@ async function start() {
   child.once('error', (error) => console.error('VELIORA spawn failed:', error.message));
   await attach();
 }
-async function attach() {
+async function attach(timeoutMs = 45000) {
   let observed = [];
   let page;
   try {
@@ -67,7 +67,7 @@ async function attach() {
       observed = pages.filter(p => p.type === 'page').map(p => p.url);
       return pages.find(p => p.type === 'page' && /^https?:\/\/tauri\.localhost\//.test(p.url));
     } catch { return undefined; }
-  }, 45000, 'VELIORA WebView2');
+  }, timeoutMs, 'VELIORA WebView2');
   } catch (error) {
     console.error('Observed WebView pages:', JSON.stringify(observed));
     console.error('Windows child state:', JSON.stringify({ pid: child?.pid, exit: child?.exitCode, signal: child?.signalCode }));
@@ -114,15 +114,26 @@ async function settings() {
   await evaluate('document.querySelector("[data-route=settings]").click()');
   await poll(() => evaluate('document.querySelector("main h1")?.textContent === "Настройки"'), 8000, 'Settings');
 }
-async function fileVersion() {
-  const path = resolve(executable).replaceAll("'", "''");
-  const script = "(Get-Item -LiteralPath '" + path + "').VersionInfo.ProductVersion";
-  const { execFileSync } = await import('node:child_process');
-  try {
-    return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8', windowsHide: true,
-    }).trim();
-  } catch { return ''; }
+const installedPath = resolve(executable).replaceAll("'", "''");
+function powershell(script) {
+  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', windowsHide: true,
+  }).trim();
+}
+function fileVersion() {
+  try { return powershell("(Get-Item -LiteralPath '" + installedPath + "').VersionInfo.ProductVersion"); }
+  catch { return ''; }
+}
+function installedProcesses() {
+  const script = "$matching=@(Get-Process -Name VELIORA -ErrorAction SilentlyContinue | Where-Object Path -IEQ '"
+    + installedPath + "'); ConvertTo-Json -Compress -InputObject @($matching | Select-Object Id,@{Name='MainWindowHandle';Expression={$_.MainWindowHandle.ToInt64()}})";
+  return JSON.parse(powershell(script));
+}
+function closeStartedWindow(pid) {
+  assert(Number.isInteger(pid) && pid > 0);
+  const statement = "$p=Get-Process -Id " + pid + "; if($p.Path -ine '" + installedPath
+    + "') { throw 'Unexpected updater process path' }; $p.CloseMainWindow()";
+  assert.equal(powershell(statement), 'True', 'Updated VELIORA refused its normal close request');
 }
 
 let failed = false;
@@ -153,11 +164,15 @@ try {
     assert.notEqual(installed, expected);
     const config = await invoke('config_get');
     config.app.reduceTransparency = true;
+    config.app.tray = false;
+    config.app.closeToTray = false;
     config.tgws.port = 32144;
     await invoke('config_set', { config });
     await invoke('managed_site_add', { input: 'https://example.net' });
     await poll(() => evaluate('document.querySelector("[role=dialog] h2")?.textContent === ' + JSON.stringify('VELIORA ' + expected)), 29000, 'automatic update notification from GitHub');
+    await delay(450);
     await screenshot('old-' + installed + '-offer');
+    console.log('Original ' + installed + ' displayed the automatic update offer.');
     await click('Напомнить позже');
     await settings();
     await click('Проверить обновления');
@@ -172,17 +187,30 @@ try {
     ws.close();
     ws = undefined;
     child = undefined;
-    await poll(async () => (await fileVersion()).startsWith(expected), 90000, 'installed executable version');
+    await poll(() => fileVersion().startsWith(expected), 90000, 'installed executable version');
+    console.log('Signed installation completed from ' + installed + ' to ' + fileVersion());
     let automaticallyRelaunched = true;
-    try { await attach(); }
-    catch {
-      automaticallyRelaunched = false;
-      assert(!(await fetch(url, { signal: AbortSignal.timeout(1000) }).then(() => true).catch(() => false)), 'Unexpected WebView2 state after install');
+    try {
+      await attach(4500);
+    } catch {
+      const autoStart = await poll(() => {
+        const windows = installedProcesses().filter(process => process.MainWindowHandle !== 0);
+        return windows.length === 1 ? windows[0] : null;
+      }, 12000, 'visible application launched by the installer').catch(() => undefined);
+      automaticallyRelaunched = Boolean(autoStart);
+      if (autoStart) {
+        console.log('Installer relaunched VELIORA with a visible window; its debugger environment was not inherited.');
+        closeStartedWindow(autoStart.Id);
+        await poll(() => !installedProcesses().some(process => process.Id === autoStart.Id), 15000, 'normal exit after automatic relaunch');
+      } else {
+        assert.equal(installedProcesses().length, 0, 'Updated executable exists without an observable window');
+      }
       await start();
     }
     assert.equal((await invoke('app_info')).version, expected);
     const after = await invoke('config_get');
     assert.equal(after.app.reduceTransparency, true);
+    assert.equal(after.app.tray, false);
     assert.equal(after.tgws.port, 32144);
     assert(after.zapret.managedSites.some(site => site.domain === 'example.net'));
     const upToDate = await invoke('app_update_check');
