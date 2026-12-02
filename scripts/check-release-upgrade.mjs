@@ -132,15 +132,21 @@ try {
   const started = Date.now();
   if (phase === 'clean') {
     assert.equal(installed, expected);
-    for (const route of ['catalog', 'zapret', 'telegram', 'appearance', 'logs', 'settings']) {
+    const pages = { catalog: 'Каталог обходов', zapret: 'Zapret', telegram: 'Telegram',
+      appearance: 'Оформление', logs: 'Журнал', settings: 'Настройки' };
+    for (const [route, heading] of Object.entries(pages)) {
       const selector = JSON.stringify('[data-route=' + route + ']');
       assert(await evaluate('Boolean(document.querySelector(' + selector + '))'), 'Missing route: ' + route);
       await evaluate('document.querySelector(' + selector + ').click()');
-      await delay(220);
-      assert(await evaluate('Boolean(document.querySelector("main h1")?.textContent?.trim())'), 'Empty page: ' + route);
+      await poll(() => evaluate('document.querySelector("main h1")?.textContent?.trim().startsWith('
+        + JSON.stringify(heading) + ')'), 15000, 'page: ' + route);
     }
     const check = await invoke('managed_target_diagnostics', { input: 'example.com', service: null });
     assert(check.checks.some(c => c.stage === 'Функции сервиса' && c.result === 'manual'));
+    const added = await invoke('managed_site_add', { input: 'https://example.net' });
+    assert.equal(added.domain, 'example.net');
+    const config = await invoke('config_get');
+    assert(config.zapret.managedSites.some(site => site.domain === 'example.net'));
     await screenshot('clean-installed-' + expected);
     console.log(JSON.stringify({ cleanInstallation: installed, navigation: 'six routes checked', elapsedMs: Date.now() - started }));
   } else {
