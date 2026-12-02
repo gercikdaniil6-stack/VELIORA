@@ -1,3 +1,4 @@
+import { Channel } from '@tauri-apps/api/core';
 import { useState } from 'react';
 import { BrandLogo } from '../brand/BrandLogo';
 import type { Route } from '../components/Sidebar';
@@ -10,6 +11,7 @@ import { Confirm, Spinner } from '../components/ui';
 import { api, type AppPrefs } from '../lib/api';
 import { native } from '../lib/native';
 import { useCore } from '../state/core';
+import { AppUpdatesSettings } from '../state/appUpdates';
 import { useStore } from '../state/store';
 
 export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
@@ -20,6 +22,7 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
   const { appearance } = useAppearance();
   const themeName = appearance.theme === 'system' ? 'System' : appearance.theme === 'custom' ? 'Своя тема' : THEME_BY_ID[appearance.theme]?.name;
   const [confirm, setConfirm] = useState<null | 'reset' | 'restart'>(null);
+  const [resetStage, setResetStage] = useState('');
   const [checking, setChecking] = useState(false);
 
   const set = (patch: Partial<AppPrefs>) => core.save((c) => ({ ...c, app: { ...c.app, ...patch } }), { quiet: true }).then((ok) => { if (ok) core.refreshInfo(); });
@@ -41,12 +44,18 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
   };
 
   const reset = async () => {
+    if (resetStage) return;
+    setResetStage('Начинаем сброс');
     try {
+      const result = await api.configFactoryReset(new Channel<string>(setResetStage));
       if (proxy.conn.phase === 'connected') await proxy.disconnect();
-      await api.configFactoryReset();
-      toast.show({ tone: 'ok', title: 'Настройки сброшены', body: 'Ключ Telegram-прокси новый — подключите прокси в Telegram заново.' });
+      const connection = result.online ? 'Контрольный HTTPS-запрос прошёл.' : 'Интернет не подтверждён контрольным запросом.';
+      const conflicts = result.possibleConflicts ? ' Есть возможные конфликты. Проверьте диагностику на главной.' : '';
+      toast.show({ tone: result.online ? 'ok' : 'error', title: 'Настройки VELIORA сброшены', body: connection + conflicts + ' Настройте подключение заново.', ms: 9000 });
     } catch (e) {
       toast.show({ tone: 'error', title: 'Сброс выполнен не полностью', body: (e as Error).message });
+    } finally {
+      setResetStage('');
     }
   };
 
@@ -66,7 +75,7 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
             <h2>Запуск</h2>
             <Setting title="Запускать вместе с Windows" desc="Через Планировщик заданий — сразу с правами администратора, без запроса UAC." checked={p.launchAtLogin} onChange={(v) => set({ launchAtLogin: v })} />
             <Setting title="Тихий старт" desc={tray ? 'Приложение запускается в трее, без окна.' : 'Сначала включите иконку в трее — без неё окно не вернуть.'} checked={p.silentStart} disabled={!tray} onChange={(v) => set({ silentStart: v })} />
-            <Setting title="Автозапуск Telegram-прокси" desc="Включает прокси при запуске VELIORA App." checked={core.config.tgws.autoStart}
+            <Setting title="Автозапуск локального прокси" desc="Включает локальный режим Telegram при запуске приложения." checked={core.config.tgws.autoStart}
               onChange={(v) => core.save((c) => ({ ...c, tgws: { ...c.tgws, autoStart: v } }), { quiet: true })} />
             <Setting title="Автозапуск Zapret" desc={core.config.zapret.strategy ? 'Включает обход при запуске VELIORA App.' : 'Сначала выберите стратегию на странице Zapret.'}
               checked={core.config.zapret.autoStart} disabled={!core.config.zapret.strategy}
@@ -74,8 +83,9 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
             <Setting title="Заставка при запуске" desc="Короткая анимация логотипа при открытии окна." checked={p.showSplash} onChange={(v) => set({ showSplash: v })} />
           </section>
 
+          <AppUpdatesSettings />
           <section className="glass card">
-            <h2>Обновления</h2>
+            <h2>Обновления компонентов</h2>
             <Setting title="Проверять обновления автоматически" desc="Сообщает о новых сборках Zapret и TgWsProxy на главной." checked={p.autoCheckUpdates} onChange={(v) => set({ autoCheckUpdates: v })} />
             <div className="setting">
               <div>
@@ -110,13 +120,28 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
 
           <section className="glass card">
             <h2>Дополнительно</h2>
+            <Setting title="Автоматически перезапускать Zapret"
+              desc="VELIORA повторяет запуск своего процесса после сбоя."
+              checked={core.config.zapret.autoResolveConflicts ?? true}
+              onChange={(value) => core.save((c) => ({ ...c, zapret: { ...c.zapret, autoResolveConflicts: value } }), { quiet: true })} />
+            <div className="setting">
+              <div><div className="setting__title">Разрешения Zapret</div><div className="setting__desc">Отозвать сохранённые разрешения на остановку сторонних служб.</div></div>
+              <button className="btn" disabled={!core.info?.admin} onClick={() => void api.forgetZapretPermissions()
+                .then(() => toast.show({ tone: 'ok', title: 'Разрешения отозваны' }))
+                .catch((e: Error) => toast.show({ tone: 'error', title: 'Не удалось отозвать разрешения', body: e.message }))}>Отозвать</button>
+            </div>
+            <div className="home-actions">
+              <button className="btn" onClick={() => onNavigate('lists')}><Icon name="lists" /> Списки Zapret</button>
+              <button className="btn" onClick={() => onNavigate('logs')}><Icon name="logs" /> Журнал</button>
+              <button className="btn" onClick={() => onNavigate('about')}><Icon name="about" /> О приложении</button>
+            </div>
             <div className="setting">
               <div><div className="setting__title">Перезапустить приложение</div><div className="setting__desc">Telegram-прокси и Zapret остановятся; без автозапуска их нужно будет включить снова.</div></div>
               <button className="btn" onClick={() => setConfirm('restart')}>Перезапустить</button>
             </div>
             <div className="setting">
-              <div><div className="setting__title">Заводские настройки</div><div className="setting__desc">Сменит ключ Telegram, сбросит стратегию, тест и настройки обхода. Списки Zapret и профили прокси сохранятся.</div></div>
-              <button className="btn btn--danger" onClick={() => setConfirm('reset')}>Сбросить…</button>
+              <div><div className="setting__title">Полный сброс и восстановление сети</div><div className="setting__desc">Остановит подключения VELIORA, выключит их автозапуск и восстановит системный прокси, если им управляет VELIORA.</div></div>
+              <button className="btn btn--danger" disabled={Boolean(resetStage)} onClick={() => setConfirm('reset')}>Сбросить…</button>
             </div>
             <div className="setting">
               <div><div className="setting__title">Выйти из VELIORA App</div><div className="setting__desc">Остановит прокси и Zapret, восстановит прежние настройки Windows.</div></div>
@@ -126,8 +151,9 @@ export function Settings({ onNavigate }: { onNavigate: (r: Route) => void }) {
         </div>
       </div>
 
-      <Confirm open={confirm === 'reset'} onClose={() => setConfirm(null)} title="Сбросить к заводским настройкам?" confirm="Сбросить" danger
-        body="Сбросятся настройки приложения, выбранная стратегия, результаты теста и настройки обхода. Будет создан новый ключ Telegram-прокси — ссылку придётся добавить в Telegram заново." onConfirm={reset} />
+      {resetStage && <div className="banner glass" role="status"><Spinner size={16} /> {resetStage}…</div>}
+      <Confirm open={confirm === 'reset'} onClose={() => setConfirm(null)} title="Выполнить полный сброс и восстановление сети?" confirm="Сбросить" danger
+        body="Подключения и их автозапуск выключатся. VELIORA восстановит сохранённый системный прокси, если применённые ею параметры ещё действуют. Стратегии, списки и ключ Telegram сохранятся." onConfirm={reset} />
       <Confirm open={confirm === 'restart'} onClose={() => setConfirm(null)} title="Перезапустить VELIORA App?" confirm="Перезапустить"
         body="Приложение закроется и откроется снова." onConfirm={() => api.restart().catch((e) => toast.show({ tone: 'error', title: 'Не удалось перезапустить', body: e.message }))} />
     </div>

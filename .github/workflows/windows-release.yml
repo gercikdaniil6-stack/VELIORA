@@ -1,0 +1,66 @@
+name: Prepare signed Windows release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  draft:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $package = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $cargo = [regex]::Match((Get-Content src-tauri/Cargo.toml -Raw),'(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$version" -or $package -cne $version -or $cargo -cne $version) {
+            throw 'Tag, app and package versions must agree and be stable versions.'
+          }
+
+      - name: Check for an existing release
+        id: existing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == `"$env:GITHUB_REF_NAME`") | .id"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not query the release list.' }
+          if ($release) { 'present=true' >> $env:GITHUB_OUTPUT }
+
+      - name: Install locked frontend dependencies
+        if: steps.existing.outputs.present != 'true'
+        run: npm ci
+
+      - name: Build and sign NSIS installer
+        if: steps.existing.outputs.present != 'true'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY -or !$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+            throw 'Configure Tauri updater signing secrets.'
+          }
+          ./scripts/release.ps1 -SignedUpdater
+
+      - name: Create a draft release
+        if: steps.existing.outputs.present != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $dir = "src-tauri/target/release/veliora-$tag"
+          $files = @(Get-ChildItem -LiteralPath $dir -File | Where-Object Name -ne 'release-notes.md' | Select-Object -ExpandProperty FullName)
+          gh release create $tag @files --verify-tag --draft --title "VELIORA $tag" --notes-file "$dir/release-notes.md"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create draft release.' }

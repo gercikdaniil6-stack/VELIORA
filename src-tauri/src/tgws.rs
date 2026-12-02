@@ -47,17 +47,6 @@ fn port_free(addr: SocketAddr) -> bool {
     TcpListener::bind(addr).is_ok()
 }
 
-/// Kills leftovers of our own proxy (never other programs' processes).
-fn kill_stale(bin: &std::path::Path) -> usize {
-    let mut n = 0;
-    for p in win::find_processes(EXE) {
-        if win::process_path(p.pid).is_some_and(|path| path.eq(bin)) && win::kill_pid(p.pid) {
-            n += 1;
-        }
-    }
-    n
-}
-
 pub fn start(c: &Arc<Component>, cfg: &TgwsConfig, bin: &std::path::Path) -> Result<(), String> {
     let _guard = c.op.lock();
     if c.alive() {
@@ -78,17 +67,10 @@ pub fn start(c: &Arc<Component>, cfg: &TgwsConfig, bin: &std::path::Path) -> Res
     logs::info("tgws", format!("запуск на {}:{}", cfg.host, cfg.port));
 
     if !port_free(addr) {
-        let killed = kill_stale(bin);
-        if killed > 0 {
-            logs::warn("tgws", format!("остановлен зависший экземпляр прокси ({killed})"));
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        if !port_free(addr) {
-            return Err(c.fail(format!(
-                "Порт {} занят другой программой. Укажите другой порт в разделе Telegram или закройте программу, которая его использует.",
-                cfg.port
-            )));
-        }
+        return Err(c.fail(format!(
+            "Порт {} недоступен. Проверьте владельца в диагностике или выберите другой порт.",
+            cfg.port
+        )));
     }
 
     let mut cmd = win::hidden(bin);
@@ -116,8 +98,13 @@ pub fn start(c: &Arc<Component>, cfg: &TgwsConfig, bin: &std::path::Path) -> Res
             c.kill();
             return Err(c.fail(format!("Прокси не смог занять порт {}.", cfg.port)));
         }
-        let probe = if addr.ip().is_unspecified() { SocketAddr::from(([127, 0, 0, 1], addr.port())) } else { addr };
-        if TcpStream::connect_timeout(&probe, Duration::from_millis(250)).is_ok() {
+        let probe = if addr.ip().is_unspecified() {
+            if addr.is_ipv4() { SocketAddr::from(([127, 0, 0, 1], addr.port())) }
+            else { SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port())) }
+        } else { addr };
+        if win::tcp_listener_owner(addr).is_some_and(|owner| c.owns_process(owner))
+            && TcpStream::connect_timeout(&probe, Duration::from_millis(250)).is_ok()
+        {
             break;
         }
         if Instant::now() > deadline {
@@ -136,7 +123,7 @@ pub fn start(c: &Arc<Component>, cfg: &TgwsConfig, bin: &std::path::Path) -> Res
 
 pub fn stop(c: &Arc<Component>) {
     let _guard = c.op.lock();
-    if !c.alive() {
+    if c.drained() {
         c.mark_stopped();
         return;
     }
