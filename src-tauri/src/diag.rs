@@ -97,24 +97,22 @@ pub fn run(ctx: &Ctx) -> DiagReport {
 
     // 3. Component files
     let zdir = zapret::active_dir(ctx.resources);
-    let missing: Vec<&str> = ["winws.exe", "WinDivert.dll", "WinDivert64.sys", "cygwin1.dll"].into_iter().filter(|f| !zdir.join("bin").join(f).exists()).collect();
-    if missing.is_empty() {
-        passed.push("Файлы Zapret".into());
-    } else {
+    if let Err(error) = zapret::check_bundle(&zdir) {
         issues.push(Issue {
             id: "zapret-files",
             severity: "error",
-            title: "Файлы Zapret не найдены".into(),
+            title: "Сборка Zapret неполная".into(),
             impact: "Не будет работать: Zapret.".into(),
-            detail: format!("Нет файлов: {}. Чаще всего их помещает в карантин антивирус: драйвер перехвата трафика похож на подозрительную программу.", missing.join(", ")),
+            detail: error,
             steps: vec![
-                "Откройте «Безопасность Windows» → «Защита от вирусов и угроз» → «Журнал защиты» и восстановите файлы VELIORA.".into(),
-                format!("Добавьте в исключения папки «{}» и папку установки VELIORA App.", win::program_data().display()),
-                "Переустановите VELIORA App, если файлы не восстановились.".into(),
+                "Проверьте журнал защиты Windows. Если файл помещён в карантин, проверьте его происхождение и отправьте отчёт в поддержку.".into(),
+                "Переустановите сборку Zapret из приложения или установите проверенную версию VELIORA.".into(),
             ],
             commands: vec![],
             actions: vec![Action { kind: "security", label: "Открыть «Безопасность Windows»" }],
         });
+    } else {
+        passed.push("Файлы Zapret".into());
     }
     let tg_bin = crate::tgws::binary(ctx.resources);
     if tg_bin.exists() {

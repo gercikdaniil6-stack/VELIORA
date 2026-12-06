@@ -16,11 +16,11 @@ const tests = [
   'Изображение двигалось без зависания в течение 30 секунд.',
 ];
 
-export function DiscordDiagnostics() {
+export function DiscordDiagnostics({ engine }: { engine?: 'v1' | 'v2' | null }) {
   const core = useCore();
   const toast = useToast();
   const cfg = core.config.zapret;
-  const mode = cfg.discordUdp ?? 'bundle';
+  const mode = engine === 'v2' ? 'bundle' : cfg.discordUdp ?? 'bundle';
   const status = core.status.zapret;
   const saved = cfg.discordVerified;
   const busy = core.pending.zapret || core.tester.running || status.state === 'starting' || status.state === 'stopping';
@@ -63,18 +63,18 @@ export function DiscordDiagnostics() {
 
   return <section className="glass card">
     <div className="card__head">
-      <div><h2>Discord · голос и демонстрация</h2><p className="lead">Профиль UDP накладывается на выбранную стратегию Zapret.</p></div>
+      <div><h2>Discord · голос и демонстрация</h2><p className="lead">{engine === 'v2' ? 'Zapret 2 использует правила для Discord из выбранной стратегии.' : 'Профиль UDP применяется к выбранной стратегии Zapret.'}</p></div>
       <button className="btn" disabled={running || busy} onClick={diagnose}>
         {running ? <Spinner size={16} /> : <Icon name="refresh" size={16} />} Проверить сеть
       </button>
     </div>
     <div className="stack" style={{ gap: 14 }}>
-      <div>
+      {engine === 'v1' && <div>
         <SelectBox label="UDP для Discord" value={mode} disabled={busy || running || saving || !cfg.strategy}
           options={Object.entries(modes).map(([value, info]) => ({ value, label: info.label }))}
           onChange={v => apply(v as DiscordUdp)} />
         <p className="field__hint">{modes[mode].help}</p>
-      </div>
+      </div>}
       {report && <div className="stack" style={{ gap: 8 }} aria-live="polite">
         {report.competing > 0 && <Banner tone="warn" title="Работает другой экземпляр Zapret">
           Найдено сторонних процессов winws или winws2 — {report.competing}. Остановите стороннюю службу её штатным способом перед сравнительным тестом.

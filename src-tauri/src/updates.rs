@@ -104,9 +104,14 @@ pub fn zapret_releases() -> Result<Vec<Release>, String> {
         .iter()
         .filter(|r| r["draft"].as_bool() == Some(false) && r["prerelease"].as_bool() == Some(false))
         .map(|r| {
-            let asset = r["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))));
+            let tag = r["tag_name"].as_str().unwrap_or_default();
+            let name = format!("zapret-discord-youtube-{}.zip", tag.trim_start_matches('v'));
+            let asset = r["assets"].as_array().and_then(|a| {
+                let mut matching = a.iter().filter(|x| x["name"].as_str() == Some(name.as_str()));
+                matching.next().filter(|_| matching.next().is_none())
+            });
             Release {
-                tag: r["tag_name"].as_str().unwrap_or_default().to_string(),
+                tag: tag.to_string(),
                 name: r["name"].as_str().unwrap_or_default().to_string(),
                 published_at: r["published_at"].as_str().unwrap_or_default().to_string(),
                 notes: r["body"].as_str().unwrap_or_default().chars().take(6000).collect(),
@@ -157,30 +162,35 @@ fn unpack(bytes: &[u8], staging: &Path) -> Result<(), String> {
     if zip.len() > MAX_FILES {
         return Err("В архиве слишком много файлов.".into());
     }
-    // The bundle may sit in a top-level folder; find the folder that holds general.bat.
-    let mut root = None;
+    // Locate the engine in bin/ whether or not the upstream zip has a wrapper.
+    let mut engines = Vec::new();
     for i in 0..zip.len() {
         let f = zip.by_index(i).map_err(|e| e.to_string())?;
-        if let Some(p) = f.enclosed_name() {
-            if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("general.bat")) {
-                root = Some(p.parent().map(|x| x.to_path_buf()).unwrap_or_default());
-                break;
-            }
+        let p = f.enclosed_name().ok_or("Небезопасный путь в архиве.")?;
+        if f.is_symlink() { return Err("В архиве есть символическая ссылка.".into()); }
+        let Some(bin) = p.parent().filter(|parent| parent.ends_with("bin")) else { continue };
+        if !f.is_dir() && p.file_name().and_then(|n| n.to_str()).and_then(zapret::Engine::from_executable).is_some() {
+            engines.push(bin.parent().unwrap_or_else(|| Path::new("")).to_path_buf());
         }
     }
-    let root = root.ok_or("В архиве нет general.bat — это не сборка Zapret.")?;
-    let _ = std::fs::remove_dir_all(staging);
+    let [root] = engines.as_slice() else {
+        return Err("В архиве должен быть один движок: bin/winws.exe или bin/winws2.exe.".into());
+    };
+    if staging.exists() { std::fs::remove_dir_all(staging).map_err(|e| e.to_string())?; }
     std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
     let mut total = 0u64;
     for i in 0..zip.len() {
         let f = zip.by_index(i).map_err(|e| e.to_string())?;
         let Some(path) = f.enclosed_name() else { return Err("Небезопасный путь в архиве.".into()) };
-        let Ok(rel) = path.strip_prefix(&root) else { continue };
+        let Ok(rel) = path.strip_prefix(root) else { continue };
         if rel.as_os_str().is_empty() || f.is_dir() {
             continue;
         }
-        if f.is_symlink() {
-            return Err("В архиве есть ссылка — такой архив не устанавливается.".into());
+        if rel.components().next().is_some_and(|part| {
+            let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            matches!(name.as_str(), ".originals" | "veliora.json" | "veliora.json.new")
+        }) {
+            return Err("В архиве есть служебные файлы VELIORA.".into());
         }
         if rel.components().any(|item| match item {
             std::path::Component::Normal(name) => {
@@ -267,9 +277,13 @@ fn verify_archive(bytes: &[u8], expected: &str) -> Result<(), String> {
 
 fn download_archive(tag: &str) -> Result<(Vec<u8>, String), String> {
     let release = zapret_releases()?.into_iter().find(|r| r.tag == tag).ok_or("Версия не найдена на GitHub.")?;
-    let url = release.asset_url.ok_or("В релизе нет .zip-архива.")?;
+    let name = release.asset_name.ok_or("В релизе нет официального ZIP для Windows.")?;
+    let url = release.asset_url.ok_or("В релизе нет адреса загрузки ZIP для Windows.")?;
     let expected = release.sha256.ok_or("У архива нет SHA-256 от GitHub.")?;
     let url = validate_download(&url, &expected)?;
+    if url.path() != format!("/{ZAPRET_REPO}/releases/download/{tag}/{name}") {
+        return Err("Адрес архива не соответствует выбранной версии Zapret.".into());
+    }
     if release.size > MAX_ARCHIVE { return Err("Архив слишком большой.".into()); }
     let response = client()?.get(url).send().and_then(|r| r.error_for_status()).map_err(net_err)?;
     let bytes = read_limited(response, MAX_ARCHIVE)?;
@@ -280,13 +294,17 @@ fn download_archive(tag: &str) -> Result<(Vec<u8>, String), String> {
     Ok((bytes, expected))
 }
 
-pub fn install_zapret(tag: &str, resources: &Path, zap: &Arc<Component>, cfg: &ZapretConfig) -> Result<InstallResult, String> {
+pub fn install_zapret(
+    tag: &str, resources: &Path, zap: &Arc<Component>, cfg: &ZapretConfig,
+    save: impl FnOnce(ZapretConfig) -> Result<(), String>,
+) -> Result<InstallResult, String> {
     if !safe_tag(tag) { return Err("Недопустимый номер версии Zapret.".into()); }
     zapret::protect_runtime()?;
     let current = zapret::installed_version(resources);
     if current == tag { return Err("Эта версия уже активна.".into()); }
     static UPDATING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _update = UPDATING.try_lock().ok_or("Обновление Zapret уже выполняется.")?;
+    if !zapret::runtime().is_dir() { zapret::prepare(resources)?; }
     logs::info("zapret", format!("Подготовка сборки {tag}."));
     let staging = win::program_data().join("zapret.new");
     let bundled = tag == zapret::bundled_version(resources);
@@ -328,17 +346,29 @@ pub fn install_zapret(tag: &str, resources: &Path, zap: &Arc<Component>, cfg: &Z
                 .map_err(|e| format!("Не удалось сохранить проверенный архив: {e}"))?;
         }
     }
-    let validation = zapret::validate_install(&staging, cfg);
+    let mut next = cfg.clone();
+    next.discord_verified = None;
+    let candidates = zapret::strategies(&staging);
+    if next.strategy.as_ref().is_some_and(|file| !candidates.iter().any(|entry| &entry.file == file)) {
+        next.strategy = Some("general.bat".into());
+    }
+    let validation = zapret::check_bundle(&staging)
+        .and_then(|_| zapret::save_original_lists(&staging))
+        .and_then(|_| zapret::validate_install(&staging, &next));
     if let Err(error) = validation {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
     let was_running = zap.alive();
     if was_running {
+        zapret::preflight(zap.status().pid)?;
         zapret::stop(zap);
-        std::thread::sleep(Duration::from_millis(400));
     }
-    let result = zapret::finalize_install(&staging, tag, if bundled { "bundled" } else { "update" });
+    if !zap.drained() {
+        return Err("Не подтверждена остановка предыдущего процесса Zapret.".into());
+    }
+    let previous = zapret::PendingUpdate { strategy: cfg.strategy.clone() };
+    let result = zapret::finalize_update(&staging, tag, if bundled { "bundled" } else { "update" }, (!was_running).then_some(previous));
     let _ = std::fs::remove_dir_all(&staging);
     if let Err(error)=result {
         if was_running {
@@ -348,12 +378,20 @@ pub fn install_zapret(tag: &str, resources: &Path, zap: &Arc<Component>, cfg: &Z
     }
     let dir = zapret::runtime();
     let count = zapret::strategies(&dir).len();
-    if was_running && cfg.strategy.as_ref().is_some_and(|s| dir.join(s).exists()) {
-        if let Err(error)=zapret::start(zap,resources,cfg) {
-            zapret::rollback_install().map_err(|rollback|format!("Запуск новой сборки: {error}. Откат не удался: {rollback}"))?;
-            zapret::start(zap,resources,cfg).map_err(|restart|format!("Новая сборка не запустилась: {error}. Прежняя восстановлена, но её запуск не удался: {restart}"))?;
-            return Err(format!("Новая сборка не запустилась. Прежняя восстановлена: {error}"));
+    let activation = (|| {
+        if was_running { zapret::start(zap, resources, &next)?; }
+        save(next)
+    })();
+    if let Err(error) = activation {
+        zapret::stop(zap);
+        if !zap.drained() {
+            return Err(format!("{error}. Откат остановлен: процесс новой сборки ещё работает."));
         }
+        zapret::rollback_install().map_err(|rollback| format!("{error}. Откат не удался: {rollback}"))?;
+        if was_running {
+            zapret::start(zap, resources, cfg).map_err(|restart| format!("{error}. Прежняя сборка восстановлена, но её запуск не удался: {restart}"))?;
+        }
+        return Err(format!("{error}. Прежняя сборка восстановлена."));
     }
     Ok(InstallResult { version: tag.to_string(), strategies: count })
 }
@@ -386,11 +424,66 @@ mod tests {
         let good = archive(&["bundle/general.bat", "bundle/bin/winws.exe"]);
         super::unpack(&good, &staging).unwrap();
         assert_eq!(std::fs::read(staging.join("bin/winws.exe")).unwrap(), b"test");
-        let traversal = archive(&["general.bat", "../veliora-escape.txt"]);
+        let v2 = archive(&["bundle/general.bat", "bundle/bin/winws2.exe", "bundle/lua/zapret-lib.lua"]);
+        super::unpack(&v2, &staging).unwrap();
+        assert_eq!(super::zapret::engine(&staging).unwrap(), super::zapret::Engine::V2);
+        assert!(!staging.join("bin/winws.exe").exists());
+        let traversal = archive(&["general.bat", "bin/winws2.exe", "../veliora-escape.txt"]);
         assert!(super::unpack(&traversal, &staging).is_err());
         let duplicate = archive(&["general.bat", "bin/winws.exe", "bin/WINWS.exe"]);
         assert!(super::unpack(&duplicate, &staging).is_err());
         std::fs::remove_dir_all(staging).unwrap();
+    }
+
+    #[test]
+    #[ignore = "queries official GitHub releases"]
+    fn downloads_official_archives_for_both_engines() {
+        for (tag, generation) in [("1.10.4", super::zapret::Engine::V1), ("2.0.0", super::zapret::Engine::V2)] {
+            let (bytes, _) = super::download_archive(tag).unwrap_or_else(|error| panic!("{tag}: {error}"));
+            let dir = std::env::temp_dir().join(format!("veliora-zapret-download-{}", crate::win::random_hex(8)));
+            super::unpack(&bytes, &dir).unwrap();
+            assert_eq!(super::zapret::check_bundle(&dir).unwrap(), generation);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the official Flowseal 2.0.0 ZIP and Windows x64"]
+    fn official_zapret2_strategies_pass_native_dry_run() {
+        let _native = super::zapret::NATIVE_TEST.lock();
+        let archive = std::env::var_os("VELIORA_ZAPRET2_ARCHIVE").expect("set VELIORA_ZAPRET2_ARCHIVE");
+        let bytes = std::fs::read(archive).unwrap();
+        super::verify_archive(&bytes, "d684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70").unwrap();
+        let temp = std::env::temp_dir().join(format!("veliora-zapret2-test-{}", crate::win::random_hex(8)));
+        super::unpack(&bytes, &temp).unwrap();
+        super::zapret::ensure_user_files(&temp);
+        let mut cfg = super::ZapretConfig::default();
+        cfg.managed_sites.push(crate::managed_sites::Site {
+            name: None, domain: "example.com".into(), enabled: true, strategy: None,
+        });
+        let list = super::zapret::strategies(&temp);
+        assert_eq!(list.len(), 24);
+        for (game, ipset, custom_blob) in [("off", "basic", false), ("all", "full", true), ("udp", "any", true)] {
+            cfg.game_filter = game.into();
+            cfg.ipset_mode = ipset.into();
+            cfg.fake_discord = custom_blob.then(|| "stun.bin".into());
+            cfg.fake_game = custom_blob.then(|| "stun2.bin".into());
+            super::zapret::write_ipset(&temp, ipset).unwrap();
+            for strategy in &list {
+                let args = super::zapret::build_args(&temp, &strategy.file, &cfg)
+                    .unwrap_or_else(|e| panic!("{}: {e}", strategy.file));
+                let domains = crate::managed_sites::domains(&cfg.managed_sites, &cfg.managed_services, &strategy.file);
+                crate::managed_sites::write(&temp, &domains).unwrap();
+                let out = super::zapret::engine_command(&temp, super::zapret::Engine::V2)
+                    .arg("--dry-run").args(args)
+                    .env("__COMPAT_LAYER", "RunAsInvoker").output().unwrap();
+                assert!(out.status.success(), "{} ({game}/{ipset}), {}: {}{}", strategy.file, out.status,
+                    String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        std::fs::remove_file(temp.join("lua/zapret-lib.lua")).unwrap();
+        assert!(super::zapret::build_args(&temp, "general.bat", &cfg).unwrap_err().contains("zapret-lib.lua"));
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

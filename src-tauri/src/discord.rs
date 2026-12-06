@@ -214,7 +214,11 @@ pub async fn discord_confirm_media(
             .ok_or("Запустите выбранную стратегию Zapret.")?;
         let verified = DiscordVerified {
             strategy,
-            udp: cfg.zapret.discord_udp,
+            udp: if zapret::engine(&zapret::active_dir(&state.resources())) == Ok(zapret::Engine::V2) {
+                DiscordUdp::Bundle
+            } else {
+                cfg.zapret.discord_udp
+            },
             version: zapret::installed_version(&state.resources()),
             at: win::now_ms(),
         };

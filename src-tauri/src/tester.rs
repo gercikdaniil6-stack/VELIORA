@@ -430,10 +430,10 @@ fn test_one(zap: &Arc<Component>, dir: &Path, file: &str, cfg: &ZapretConfig, ba
                 if zap.alive() {
                     evaluate(baseline, &probes)
                 } else {
-                    failed_start(file, baseline, "winws.exe завершился во время проверки.", zap.tail())
+                    failed_start(file, baseline, "Движок Zapret завершился во время проверки.", zap.tail())
                 }
             } else {
-                failed_start(file, baseline, "winws.exe завершился перед проверкой.", zap.tail())
+                failed_start(file, baseline, "Движок Zapret завершился перед проверкой.", zap.tail())
             }
         }
         Err(error) => failed_start(file, baseline, "Не удалось запустить стратегию.", error),

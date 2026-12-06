@@ -72,6 +72,7 @@ function useCoreValue() {
     const offs: Promise<() => void>[] = [
       listen<{ component: Component; status: CoreStatus }>('core://status', (p) => setStatus((s) => ({ ...s, [p.component]: p.status }))),
       listen<Config>('config://changed', setConfig),
+      listen('zapret://version-changed', () => { void refreshInfo(); void refreshTester(); }),
       listen<TestProgress>('tester://progress', (p) => {
         const done = p.phase === 'done' || p.phase === 'cancelled' || p.phase === 'error';
         setTester((s) => ({ ...s, progress: p, running: !done }));

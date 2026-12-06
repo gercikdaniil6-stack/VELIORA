@@ -94,7 +94,7 @@ export interface AppInfo {
 
 export interface Strategy { file: string; name: string; note?: string | null; gameFilter: boolean; fakeDiscord: boolean; fakeGame: boolean }
 export interface FakeFile { file: string; label: string }
-export interface ZapretOverview { strategies: Strategy[]; fakes: FakeFile[]; ipsetFull: number; version: string; source: string; ready: boolean; admin: boolean }
+export interface ZapretOverview { strategies: Strategy[]; fakes: FakeFile[]; ipsetFull: number; version: string; engine: 'v1' | 'v2' | null; source: string; ready: boolean; admin: boolean }
 
 export interface ListInfo { file: string; title: string; desc: string; kind: 'domains' | 'ips'; user: boolean; count: number; hasBackup: boolean }
 export interface WriteResult { saved: number; rejected: string[] }
@@ -204,7 +204,7 @@ export const api = {
   forgetZapretPermissions: () => call<void>('zapret_conflict_forget'),
   zapretStop: () => call<CoreStatus>('zapret_stop'),
   zapretRestart: () => call<CoreStatus>('zapret_restart'),
-  zapretOverview: () => call<ZapretOverview>('zapret_overview', undefined, { strategies: [], fakes: [], ipsetFull: 0, version: '1.10.4', source: 'bundled', ready: false, admin: false }),
+  zapretOverview: () => call<ZapretOverview>('zapret_overview', undefined, { strategies: [], fakes: [], ipsetFull: 0, version: '1.10.4', engine: 'v1', source: 'bundled', ready: false, admin: false }),
 
   listsInfo: () => call<ListInfo[]>('lists_info', undefined, []),
   listRead: (file: string) => call<string[]>('list_read', { file }, []),

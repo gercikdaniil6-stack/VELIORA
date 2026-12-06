@@ -1,6 +1,6 @@
 [package]
 name = "veliora-app"
-version = "2.2.12"
+version = "2.2.13-beta.1"
 description = "VELIORA App — Telegram proxy, Zapret DPI bypass and system proxy manager"
 authors = ["VELIORA"]
 edition = "2021"

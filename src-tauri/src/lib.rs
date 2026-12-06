@@ -430,8 +430,39 @@ async fn tgws_regenerate_secret(app: AppHandle) -> Result<String, String> {
 
 fn start_zapret(app: &AppHandle) -> Result<(), String> {
     let st = app.state::<AppState>();
-    let cfg = st.cfg().zapret;
-    zapret::start(&st.network.zapret, &st.resources(), &cfg)
+    let mut cfg = st.cfg();
+    let resources = st.resources();
+    let zap = &st.network.zapret;
+    let pending = zapret::bundle_state(&zapret::runtime()).and_then(|state| state.pending);
+    let Some(pending) = pending.filter(|_| cfg.zapret.strategy.is_some() && !zap.alive()) else {
+        return zapret::start(zap, &resources, &cfg.zapret);
+    };
+    zapret::protect_runtime()?;
+    zapret::preflight(None)?;
+    match zapret::start(zap, &resources, &cfg.zapret) {
+        Ok(()) => {
+            if let Err(error) = zapret::confirm_update() { logs::warn("zapret", error); }
+            Ok(())
+        }
+        Err(error) => {
+            if !zap.drained() { return Err(error); }
+            zapret::rollback_install().map_err(|rollback| format!("{error} Откат не удался: {rollback}"))?;
+            cfg.zapret.strategy = pending.strategy;
+            cfg.zapret.discord_verified = None;
+            st.tester.reset();
+            let saved = apply_config(app, cfg.clone());
+            let _ = app.emit("zapret://version-changed", ());
+            saved.map_err(|save| format!("{error} Прежняя сборка восстановлена. Не удалось сохранить настройки: {save}"))?;
+            let message = format!("Новая сборка не запустилась. Восстановлена Zapret {}.", zapret::installed_version(&resources));
+            logs::warn("zapret", format!("{message} {error}"));
+            let _ = app.emit("zapret://maintenance", &message);
+            if cfg.zapret.strategy.is_none() {
+                return Err(message);
+            }
+            zapret::start(zap, &resources, &cfg.zapret)
+                .map_err(|restart| format!("{message} Не удалось запустить прежнюю сборку: {restart}"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -485,8 +516,7 @@ pub(crate) fn recover_zapret(app: &AppHandle, generation: u64) {
         if st.network.quitting.load(Ordering::SeqCst) || st.tester.is_running() ||
             !st.cfg().zapret.auto_resolve_conflicts || !st.network.zapret.current_crash(generation) { return; }
         let _ = app.emit("zapret://maintenance", "Zapret неожиданно завершился. Восстанавливаем подключение…");
-        let cfg = st.cfg().zapret;
-        match zapret::start(&st.network.zapret, &st.resources(), &cfg) {
+        match start_zapret(&app) {
             Ok(()) => { let _ = app.emit("zapret://maintenance", "Работа Zapret восстановлена."); }
             Err(error) => {
                 logs::warn("zapret", format!("Автовосстановление завершилось ошибкой: {error}"));
@@ -537,8 +567,7 @@ async fn zapret_restart(app: AppHandle) -> Result<CoreStatus, String> {
         }
         zapret::stop(&st.network.zapret);
         std::thread::sleep(Duration::from_millis(400));
-        let cfg = st.cfg().zapret;
-        zapret::start(&st.network.zapret, &st.resources(), &cfg)?;
+        start_zapret(&app)?;
         Ok(st.network.zapret.status())
     })
     .await
@@ -551,6 +580,7 @@ struct ZapretOverview {
     fakes: Vec<zapret::FakeFile>,
     ipset_full: usize,
     version: String,
+    engine: Option<zapret::Engine>,
     source: String,
     ready: bool,
     admin: bool,
@@ -567,7 +597,8 @@ async fn zapret_overview(app: AppHandle) -> ZapretOverview {
             fakes: zapret::fakes(&dir),
             ipset_full: zapret::ipset_full_count(&dir),
             version: zapret::installed_version(&res),
-            source: zapret::bundle_state(&zapret::runtime()).map(|s| s.source).unwrap_or_else(|| "bundled".into()),
+            engine: zapret::engine(&dir).ok(),
+            source: zapret::bundle_state(&dir).map(|s| s.source).unwrap_or_else(|| "bundled".into()),
             ready: dir == zapret::runtime(),
             admin: win::is_admin(),
         }
@@ -883,8 +914,13 @@ async fn updates_zapret_install(app: AppHandle, tag: String) -> Result<updates::
             return Err("Идёт тестирование стратегий — дождитесь окончания.".into());
         }
         let cfg = st.cfg();
-        let r = updates::install_zapret(&tag, &st.resources(), &st.network.zapret, &cfg.zapret)?;
+        let r = updates::install_zapret(&tag, &st.resources(), &st.network.zapret, &cfg.zapret, |zapret| {
+            let mut next = cfg.clone();
+            next.zapret = zapret;
+            apply_config(&app, next).map(|_| ())
+        })?;
         st.tester.reset();
+        let _ = app.emit("zapret://version-changed", ());
         Ok(r)
     })
     .await

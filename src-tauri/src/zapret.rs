@@ -1,4 +1,4 @@
-//! Zapret DPI bypass: runs winws.exe (bol-van/zapret) with the strategies of the
+//! Runs the matching Zapret engine with the strategies of the
 //! Flowseal/zapret-discord-youtube bundle. Strategies are parsed from the
 //! bundle's general*.bat files and launched directly — no cmd.exe, no
 //! service.bat — so VELIORA controls the game filter, IPSet mode and fakes.
@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 pub const PLACEHOLDER_DOMAIN: &str = "domain.example.abc";
 pub const PLACEHOLDER_IP: &str = "203.0.113.113/32";
 const USER_FILES: [&str; 4] = ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt", "ipset-all-user.txt"];
+
+#[cfg(test)]
+pub(crate) static NATIVE_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Telegram networks, added to the IPSet in "basic" mode.
 const TELEGRAM_NETS: [&str; 10] = [
@@ -43,11 +46,61 @@ pub fn runtime() -> PathBuf {
 /// The bundle that is used: the prepared working copy, else the bundled one (read-only).
 pub fn active_dir(resources: &Path) -> PathBuf {
     let rt = runtime();
-    if rt.join("bin").join("winws.exe").exists() {
+    if rt.join("veliora.json").is_file() || engine(&rt).is_ok() {
         rt
     } else {
         bundled(resources)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    V1,
+    V2,
+}
+
+impl Engine {
+    pub fn from_executable(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "winws.exe" => Some(Self::V1),
+            "winws2.exe" => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    pub fn executable(self) -> &'static str {
+        match self {
+            Self::V1 => "winws.exe",
+            Self::V2 => "winws2.exe",
+        }
+    }
+}
+
+pub fn engine(dir: &Path) -> Result<Engine, String> {
+    let bin = dir.join("bin");
+    match (bin.join("winws.exe").is_file(), bin.join("winws2.exe").is_file()) {
+        (true, false) => Ok(Engine::V1),
+        (false, true) => Ok(Engine::V2),
+        (true, true) => Err("В сборке Zapret одновременно найдены winws.exe и winws2.exe.".into()),
+        (false, false) => Err("В папке bin нет winws.exe или winws2.exe.".into()),
+    }
+}
+
+pub fn check_bundle(dir: &Path) -> Result<Engine, String> {
+    let generation = engine(dir)?;
+    for file in ["bin/WinDivert.dll", "bin/WinDivert64.sys", "bin/cygwin1.dll"] {
+        if !dir.join(file).is_file() {
+            return Err(format!("В сборке Zapret отсутствует {file}."));
+        }
+    }
+    let default = std::fs::read(dir.join("general.bat")).ok().and_then(|bytes| {
+        parse_tokens(&String::from_utf8_lossy(&bytes)).map(|(engine, _)| engine)
+    });
+    if !dir.join("lists").is_dir() || default != Some(generation) {
+        return Err("В сборке Zapret отсутствуют списки или совместимая стратегия general.bat.".into());
+    }
+    Ok(generation)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -56,6 +109,13 @@ pub struct BundleState {
     pub version: String,
     /// bundled | update
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingUpdate>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PendingUpdate {
+    pub strategy: Option<String>,
 }
 
 pub fn bundle_state(dir: &Path) -> Option<BundleState> {
@@ -95,13 +155,13 @@ pub(crate) fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Turns an unpacked bundle in `staging` into the working copy: keeps pristine
 /// list copies, carries the user's own lists over and swaps folders.
 pub fn finalize_install(staging: &Path, version: &str, source: &str) -> Result<(), String> {
+    finalize_update(staging, version, source, None)
+}
+
+pub fn finalize_update(staging: &Path, version: &str, source: &str, pending: Option<PendingUpdate>) -> Result<(), String> {
     let err = |e: std::io::Error| format!("Не удалось подготовить файлы Zapret: {e}");
-    if !staging.join("bin").join("winws.exe").exists() || !staging.join("general.bat").exists() {
-        return Err("Сборка неполная: нет bin\\winws.exe или general.bat.".into());
-    }
-    let originals = staging.join(".originals").join("lists");
-    let _ = std::fs::remove_dir_all(&originals);
-    copy_dir(&staging.join("lists"), &originals).map_err(err)?;
+    check_bundle(staging)?;
+    if !staging.join(".originals/lists").is_dir() { save_original_lists(staging)?; }
 
     let rt = runtime();
     let mut carried = 0;
@@ -113,31 +173,74 @@ pub fn finalize_install(staging: &Path, version: &str, source: &str) -> Result<(
             Err(error) => return Err(format!("Не удалось сохранить список {f}: {error}")),
         }
     }
-    let state = BundleState { version: version.to_string(), source: source.to_string() };
-    std::fs::write(staging.join("veliora.json"), serde_json::to_vec_pretty(&state).unwrap_or_default()).map_err(err)?;
+    let state = BundleState { version: version.to_string(), source: source.to_string(), pending };
+    write_bundle_state(staging, &state)?;
     ensure_user_files(staging);
     win::protected_tree(staging).map_err(err)?;
 
-    let old = win::program_data().join("zapret.old");
-    let _ = std::fs::remove_dir_all(&old);
-    if rt.exists() {
-        std::fs::rename(&rt, &old).map_err(|e| format!("Файлы Zapret заняты другой программой: {e}"))?;
-    }
-    if let Err(e) = std::fs::rename(staging, &rt) {
-        let _ = std::fs::rename(&old, &rt);
-        return Err(format!("Не удалось заменить файлы Zapret: {e}"));
-    }
+    swap_bundle(&win::program_data(), staging)?;
     logs::info("zapret", format!("установлена сборка {version} ({source}), перенесено ваших списков: {carried}"));
     Ok(())
 }
 
+pub fn save_original_lists(dir: &Path) -> Result<(), String> {
+    let originals = dir.join(".originals").join("lists");
+    copy_dir(&dir.join("lists"), &originals)
+        .map_err(|e| format!("Не удалось сохранить исходные списки Zapret: {e}"))
+}
+
+fn swap_bundle(root: &Path, staging: &Path) -> Result<(), String> {
+    let rt = root.join("zapret");
+    let old = root.join("zapret.old");
+    if old.exists() {
+        std::fs::remove_dir_all(&old).map_err(|e| format!("Не удалось подготовить копию для отката: {e}"))?;
+    }
+    if rt.exists() {
+        std::fs::rename(&rt, &old).map_err(|e| format!("Файлы Zapret заняты другой программой: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(staging, &rt) {
+        if old.exists() {
+            std::fs::rename(&old, &rt).map_err(|rollback| format!("Не удалось заменить файлы Zapret: {e}. Не удалось восстановить предыдущие файлы: {rollback}"))?;
+        }
+        return Err(format!("Не удалось заменить файлы Zapret: {e}"));
+    }
+    Ok(())
+}
+
+fn write_bundle_state(dir: &Path, state: &BundleState) -> Result<(), String> {
+    let file = dir.join("veliora.json");
+    let tmp = dir.join("veliora.json.new");
+    let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(tmp, file))
+        .map_err(|e| format!("Не удалось сохранить состояние сборки Zapret: {e}"))
+}
+
+pub fn confirm_update() -> Result<(), String> {
+    let dir = runtime();
+    if let Some(mut state) = bundle_state(&dir).filter(|state| state.pending.is_some()) {
+        state.pending = None;
+        write_bundle_state(&dir, &state)?;
+    }
+    Ok(())
+}
+
 pub fn rollback_install() -> Result<(), String> {
-    let root=win::program_data();
+    rollback_bundle(&win::program_data())
+}
+
+fn rollback_bundle(root: &Path) -> Result<(), String> {
     let old=root.join("zapret.old");
     let failed=root.join("zapret.failed");
     if !old.is_dir() {return Err("Предыдущая сборка недоступна.".into());}
     if failed.exists() {std::fs::remove_dir_all(&failed).map_err(|e| e.to_string())?;}
-    let current=runtime();
+    let current=root.join("zapret");
+    for file in USER_FILES {
+        let from = current.join("lists").join(file);
+        if from.is_file() {
+            std::fs::copy(from, old.join("lists").join(file))
+                .map_err(|e| format!("Не удалось перенести пользовательский список {file}: {e}"))?;
+        }
+    }
     std::fs::rename(&current,&failed).map_err(|e|e.to_string())?;
     if let Err(error)=std::fs::rename(&old,&current) {
         let _=std::fs::rename(&failed,&current);
@@ -162,11 +265,15 @@ pub fn prepare(resources: &Path) -> Result<(), String> {
     }
     protect_runtime()?;
     let rt = runtime();
+    let backup = win::program_data().join("zapret.old");
+    if !rt.exists() && backup.is_dir() {
+        std::fs::rename(&backup, &rt).map_err(|e| format!("Не удалось восстановить предыдущую сборку Zapret: {e}"))?;
+    }
     let bundled_ver = bundled_version(resources);
     let state = bundle_state(&rt);
-    let present = rt.join("bin").join("winws.exe").exists();
     let outdated = state.as_ref().is_some_and(|s| s.source == "bundled" && s.version != bundled_ver);
-    if present && state.is_some() && !outdated {
+    if state.is_some() && !outdated {
+        check_bundle(&rt)?;
         ensure_user_files(&rt);
         return Ok(());
     }
@@ -230,13 +337,23 @@ fn natural_key(s: &str) -> (String, u32) {
     (end[..split].to_ascii_lowercase(), end[split..].parse().unwrap_or(0))
 }
 
-/// Extracts the winws command line of a strategy as raw tokens (variables kept).
-pub fn parse_tokens(text: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.iter().position(|l| l.to_ascii_lowercase().contains("winws.exe\""))?;
+/// Read the official bundle's start command without executing any batch code.
+fn parse_tokens(text: &str) -> Option<(Engine, Vec<String>)> {
+    let mut lines = text.lines();
+    let (generation, args) = lines.find_map(|line| {
+        let line = line.trim();
+        let (verb, _) = line.split_once(char::is_whitespace)?;
+        if !verb.eq_ignore_ascii_case("start") { return None; }
+        let lower = line.to_ascii_lowercase();
+        [Engine::V1, Engine::V2].into_iter().find_map(|generation| {
+            let command = format!("\"%bin%{}\"", generation.executable());
+            let (_, _) = lower.split_once(&command)?;
+            let end = lower.find(&command)? + command.len();
+            Some((generation, &line[end..]))
+        })
+    })?;
     let mut joined = String::new();
-    for l in &lines[start..] {
-        let t = l.trim_end();
+    for t in std::iter::once(args).chain(lines).map(str::trim).filter(|line| !line.is_empty()) {
         if let Some(stripped) = t.strip_suffix('^') {
             joined.push_str(stripped);
             joined.push(' ');
@@ -245,9 +362,8 @@ pub fn parse_tokens(text: &str) -> Option<Vec<String>> {
             break;
         }
     }
-    let lower = joined.to_ascii_lowercase();
-    let at = lower.find("winws.exe\"")? + "winws.exe\"".len();
-    Some(tokenize(&joined[at..]))
+    let tokens = tokenize(&joined);
+    (!tokens.is_empty()).then_some((generation, tokens))
 }
 
 /// Splits a cmd.exe command line: double quotes group, `^` escapes the next
@@ -290,11 +406,13 @@ fn tokenize(s: &str) -> Vec<String> {
 }
 
 pub fn strategies(dir: &Path) -> Vec<Strategy> {
+    let Ok(generation) = engine(dir) else { return Vec::new() };
     strategy_files(dir)
         .into_iter()
         .filter_map(|file| {
             let text = String::from_utf8_lossy(&std::fs::read(dir.join(&file)).ok()?).into_owned();
-            let tokens = parse_tokens(&text)?;
+            let (strategy_engine, tokens) = parse_tokens(&text)?;
+            if strategy_engine != generation { return None; }
             let joined = tokens.join(" ");
             let note = text
                 .lines()
@@ -306,8 +424,8 @@ pub fn strategies(dir: &Path) -> Vec<Strategy> {
                 name: file.trim_end_matches(".bat").to_string(),
                 note,
                 game_filter: joined.contains("%GameFilter"),
-                fake_discord: joined.contains("ACTIVE_DISCORD_UDP.bin"),
-                fake_game: joined.contains("ACTIVE_GAME_UDP.bin"),
+                fake_discord: joined.contains("ACTIVE_DISCORD_UDP.bin") || joined.contains(":blob=ACTIVE_DISCORD"),
+                fake_game: joined.contains("ACTIVE_GAME_UDP.bin") || joined.contains(":blob=ACTIVE_GAME"),
                 file,
             })
         })
@@ -324,38 +442,75 @@ fn game_ports(cfg: &ZapretConfig) -> (String, String) {
     }
 }
 
-/// Resolves the strategy into the exact winws.exe arguments.
+/// Resolves the strategy into arguments for its own engine.
 pub fn build_args(dir: &Path, file: &str, cfg: &ZapretConfig) -> Result<Vec<String>, String> {
-    if file.contains(['/', '\\']) || file.contains("..") {
+    if file.contains(['/', '\\', ':']) || file.contains("..") || !file.ends_with(".bat") {
         return Err("Неверное имя стратегии.".into());
     }
+    let generation = engine(dir)?;
     let path = dir.join(file);
     let text = String::from_utf8_lossy(&std::fs::read(&path).map_err(|_| format!("Стратегия «{file}» не найдена."))?).into_owned();
-    let tokens = parse_tokens(&text).ok_or_else(|| format!("В файле «{file}» не найдена команда winws.exe."))?;
+    let (strategy_engine, tokens) = parse_tokens(&text).ok_or_else(|| format!("В файле «{file}» нет команды запуска Zapret."))?;
+    if strategy_engine != generation {
+        return Err(format!("Стратегия «{file}» рассчитана на {}.", strategy_engine.executable()));
+    }
     let bin = format!("{}\\", dir.join("bin").display());
     let lists = format!("{}\\", dir.join("lists").display());
+    let lua = format!("{}\\", dir.join("lua").display());
     let root = format!("{}\\", dir.display());
     let (tcp, udp) = game_ports(cfg);
     let game = if tcp != "12" { tcp.clone() } else { udp.clone() };
     let fake = |name: &Option<String>| {
-        name.as_ref().filter(|f| !f.contains(['/', '\\']) && f.ends_with(".bin") && dir.join("bin").join(f).exists()).cloned()
+        name.as_ref().filter(|f| !f.contains(['/', '\\', ':']) && f.ends_with(".bin") && dir.join("bin").join(f).is_file()).cloned()
     };
     let fake_discord = fake(&cfg.fake_discord);
     let fake_game = fake(&cfg.fake_game);
     let mut out = Vec::with_capacity(tokens.len());
     for t in tokens {
+        // Use the Flowseal Windows bundle's default YouTube WS mode. Its batch
+        // helper also edits settings and controls services, so it isn't run.
+        if generation == Engine::V2 && t == "%YoutubeWSOptions%" {
+            out.extend([
+                "--wf-tcp-empty=1".into(),
+                "--ipcache-hostname=1".into(),
+                lua_argument(dir, "wssize-compensate.lua")?,
+                lua_argument(dir, "wssize-retry.lua")?,
+            ]);
+            continue;
+        }
+        if generation == Engine::V2 && t == "%YoutubeWSProfile%" {
+            out.extend([
+                "--name=GooglevideoWS", "--filter-tcp=443", "--hostlist-domains=googlevideo.com",
+                "--payload=all", "--in-range=-s1", "--lua-desync=wssize_first_retry",
+                "--lua-desync=wssize_compensate", "--in-range=x", "--lua-desync=wssize:wsize=1:scale=1",
+                "--payload=tls_client_hello", "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+                "--new",
+            ].map(String::from));
+            continue;
+        }
+        if !t.starts_with("--") {
+            return Err(format!("В стратегии «{file}» обнаружен параметр вне команды Zapret."));
+        }
+        if generation == Engine::V2 {
+            if let Some(script) = t.strip_prefix("--lua-init=@%LUA%") {
+                out.push(lua_argument(dir, script)?);
+                continue;
+            }
+            if t.starts_with("--lua-init=") && t != "--lua-init=zero256=string.rep(string.char(0),256)" {
+                return Err(format!("Стратегия «{file}» использует неподдерживаемый способ загрузки Lua."));
+            }
+        }
         let mut a = t
             .replace("%BIN%", &bin)
             .replace("%LISTS%", &lists)
+            .replace("%LUA%", &lua)
             .replace("%~dp0", &root)
             .replace("%GameFilterTCP%", &tcp)
             .replace("%GameFilterUDP%", &udp)
             .replace("%GameFilter%", &game);
-        if let Some(f) = &fake_discord {
-            a = a.replace("ACTIVE_DISCORD_UDP.bin", f);
-        }
-        if let Some(f) = &fake_game {
-            a = a.replace("ACTIVE_GAME_UDP.bin", f);
+        if generation == Engine::V1 {
+            if let Some(f) = &fake_discord { a = a.replace("ACTIVE_DISCORD_UDP.bin", f); }
+            if let Some(f) = &fake_game { a = a.replace("ACTIVE_GAME_UDP.bin", f); }
         }
         if a.contains('%') {
             return Err(format!("Стратегия «{file}» использует неизвестную переменную: {a}"));
@@ -373,7 +528,43 @@ pub fn build_args(dir: &Path, file: &str, cfg: &ZapretConfig) -> Result<Vec<Stri
             std::iter::once(arg).chain(user_list.then(|| managed.clone()))
         }).collect();
     }
-    crate::discord::apply_udp_profile(out, cfg.discord_udp)
+    if generation == Engine::V1 {
+        return crate::discord::apply_udp_profile(out, cfg.discord_udp);
+    }
+    for (blob, replacement, file) in [
+        ("ACTIVE_DISCORD", "veliora_discord", fake_discord),
+        ("ACTIVE_GAME", "veliora_game", fake_game),
+    ] {
+        let Some(file) = file else { continue };
+        let mut used = false;
+        for arg in out.iter_mut().filter(|arg| arg.starts_with("--lua-desync=")) {
+            let mut fields: Vec<&str> = arg.split(':').collect();
+            let old = format!("blob={blob}");
+            let new = format!("blob={replacement}");
+            for field in &mut fields {
+                if *field == old {
+                    *field = &new;
+                    used = true;
+                }
+            }
+            *arg = fields.join(":");
+        }
+        if used {
+            out.insert(0, format!("--blob={replacement}:@{bin}{file}"));
+        }
+    }
+    Ok(out)
+}
+
+fn lua_argument(dir: &Path, name: &str) -> Result<String, String> {
+    if name.contains(['/', '\\', ':']) || !name.ends_with(".lua") {
+        return Err("Стратегия ссылается на Lua-скрипт вне папки сборки.".into());
+    }
+    let path = dir.join("lua").join(name);
+    if !path.is_file() {
+        return Err(format!("В сборке Zapret отсутствует Lua-скрипт {name}."));
+    }
+    Ok(format!("--lua-init=@{}", path.display()))
 }
 
 #[derive(Serialize, Clone)]
@@ -451,19 +642,14 @@ fn classify(line: &str) -> (&'static str, Option<Health>) {
 }
 
 pub fn validate_install(dir: &Path, cfg: &ZapretConfig) -> Result<(), String> {
-    let bin = dir.join("bin");
-    if !["winws.exe", "WinDivert.dll", "WinDivert64.sys", "cygwin1.dll"].iter().all(|name| bin.join(name).is_file()) {
-        return Err("В архиве отсутствуют компоненты winws или WinDivert.".into());
-    }
-    if !dir.join("general.bat").is_file() || !dir.join("lists").is_dir() {
-        return Err("В архиве отсутствуют стратегия или списки Zapret.".into());
-    }
-    let Some(strategy) = &cfg.strategy else { return Ok(()); };
+    let generation = check_bundle(dir)?;
+    let strategy = cfg.strategy.as_deref().unwrap_or("general.bat");
     ensure_user_files(dir);
     let domains = crate::managed_sites::domains(&cfg.managed_sites, &cfg.managed_services, strategy);
     if !domains.is_empty() { crate::managed_sites::write(dir, &domains)?; }
+    write_ipset(dir, &cfg.ipset_mode)?;
     let args = build_args(dir, strategy, cfg)?;
-    let mut child = win::hidden(bin.join("winws.exe")).arg("--dry-run").args(args).current_dir(&bin)
+    let mut child = engine_command(dir, generation).arg("--dry-run").args(args)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null()).spawn()
         .map_err(|e| format!("Не удалось проверить стратегию в выбранной версии: {e}"))?;
@@ -482,7 +668,15 @@ pub fn validate_install(dir: &Path, cfg: &ZapretConfig) -> Result<(), String> {
     }
 }
 
+pub(crate) fn engine_command(dir: &Path, generation: Engine) -> std::process::Command {
+    let bin = dir.join("bin");
+    let mut command = win::hidden(bin.join(generation.executable()));
+    command.current_dir(bin).env_remove("EXEDIR");
+    command
+}
+
 pub fn launch(c: &Arc<Component>, dir: &Path, file: &str, cfg: &ZapretConfig, quiet: bool) -> Result<u32, String> {
+    let generation = engine(dir)?;
     let args = build_args(dir, file, cfg)?;
     ensure_user_files(dir);
     let domains = crate::managed_sites::domains(&cfg.managed_sites, &cfg.managed_services, file);
@@ -490,10 +684,10 @@ pub fn launch(c: &Arc<Component>, dir: &Path, file: &str, cfg: &ZapretConfig, qu
         crate::managed_sites::write(dir, &domains)?;
     }
     write_ipset(dir, &cfg.ipset_mode)?;
-    let mut cmd = win::hidden(dir.join("bin").join("winws.exe"));
-    cmd.args(&args).current_dir(dir.join("bin"));
+    let mut cmd = engine_command(dir, generation);
+    cmd.args(&args);
     if !quiet {
-        logs::info("zapret", format!("запуск стратегии «{}», Discord UDP: {:?}", file.trim_end_matches(".bat"), cfg.discord_udp));
+        logs::info("zapret", format!("запуск {} со стратегией «{}»", generation.executable(), file.trim_end_matches(".bat")));
     }
     c.spawn(cmd, if quiet { classify_quiet } else { classify })
 }
@@ -824,12 +1018,37 @@ mod tests {
 
     #[test]
     fn parses_strategy_line() {
-        let t = parse_tokens(BAT).unwrap();
+        let (generation, t) = parse_tokens(BAT).unwrap();
+        assert_eq!(generation, Engine::V1);
         assert_eq!(t[0], "--wf-tcp=80,443,%GameFilterTCP%");
         assert_eq!(t[3], "--hostlist=%LISTS%list-general.txt");
         assert_eq!(t.last().unwrap(), "--dpi-desync-fake-discord=%BIN%ACTIVE_DISCORD_UDP.bin");
         assert!(t.iter().all(|x| !x.contains('^')));
         assert_eq!(tokenize(r#"--a=^! --b="x^y" --c=^^"#), vec!["--a=!", "--b=x^y", "--c=^"]);
+    }
+
+    #[test]
+    fn update_rollback_restores_engine_and_keeps_user_lists() {
+        let root = std::env::temp_dir().join(format!("veliora-zapret-swap-{}", win::random_hex(8)));
+        let current = root.join("zapret");
+        let staging = root.join("staging");
+        for (dir, executable) in [(&current, "winws.exe"), (&staging, "winws2.exe")] {
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::create_dir_all(dir.join("lists")).unwrap();
+            std::fs::write(dir.join("bin").join(executable), b"fixture").unwrap();
+        }
+        let user_list = "lists/list-general-user.txt";
+        std::fs::write(current.join(user_list), "old.example").unwrap();
+        swap_bundle(&root, &staging).unwrap();
+        assert_eq!(engine(&current).unwrap(), Engine::V2);
+        std::fs::write(current.join(user_list), "edited.example").unwrap();
+        rollback_bundle(&root).unwrap();
+        assert_eq!(engine(&current).unwrap(), Engine::V1);
+        assert_eq!(std::fs::read_to_string(current.join(user_list)).unwrap(), "edited.example");
+        assert_eq!(engine(&root.join("zapret.failed")).unwrap(), Engine::V2);
+        assert!(swap_bundle(&root, &staging).is_err());
+        assert_eq!(engine(&current).unwrap(), Engine::V1);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -904,6 +1123,7 @@ mod winws_args {
     #[test]
     #[ignore]
     fn winws_parses_every_strategy() {
+        let _native = NATIVE_TEST.lock();
         // Work on a copy prepared exactly like the runtime folder (user lists, ipset).
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("components").join("zapret");
         let dir = std::env::temp_dir().join(format!("veliora-winws-test-{}", std::process::id()));
@@ -928,11 +1148,10 @@ mod winws_args {
                         let args = build_args(&dir, &s.file, &cfg).unwrap();
                         // --dry-run: winws validates every option and exits. RunAsInvoker only skips the
                         // manifest's elevation request; the check itself needs no rights.
-                        let out = std::process::Command::new(dir.join("bin").join("winws.exe"))
+                        let out = engine_command(&dir, Engine::V1)
                             .arg("--dry-run")
                             .args(&args)
                             .env("__COMPAT_LAYER", "RunAsInvoker")
-                            .current_dir(dir.join("bin"))
                             .output()
                             .unwrap();
                         let text = format!(

@@ -148,7 +148,7 @@ export function Zapret() {
 
         <section className="glass card manager-version-card">
           <h2>Версия сборки</h2>
-          <p className="lead">Установлена <b>{ov?.version ?? '…'}</b>{ov?.source === 'update' ? ' (обновлена из приложения)' : ' (встроенная)'}. Источник — официальные релизы Flowseal/zapret-discord-youtube, установка только с проверкой SHA-256.</p>
+          <p className="lead">Установлена <b>{ov?.version ?? '…'}</b>{ov?.engine && ` · движок Zapret ${ov.engine === 'v2' ? '2' : '1'}`}. Сборки из официальных релизов Flowseal проверяются по SHA-256.</p>
           <div className="manager-controls manager-version">
             {releases.length > 0 && <SelectBox label="Версия Zapret" value={selected?.tag ?? ''} onChange={setPick} disabled={installing}
               options={releases.map((r) => ({
@@ -169,7 +169,7 @@ export function Zapret() {
           {selected && <p className="field__hint">При смене версии VELIORA проверяет совместимость выбранной стратегии и переносит пользовательские списки.</p>}
         </section>
 
-        <DiscordDiagnostics />
+        <DiscordDiagnostics engine={ov?.engine} />
 
         <section className="glass card">
           <div className="card__head">

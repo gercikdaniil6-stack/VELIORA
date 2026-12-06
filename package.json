@@ -2,7 +2,7 @@
   "name": "veliora-app",
   "productName": "VELIORA App",
   "private": true,
-  "version": "2.2.12",
+  "version": "2.2.13-beta.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
