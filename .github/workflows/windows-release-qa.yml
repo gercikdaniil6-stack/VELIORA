@@ -2,7 +2,7 @@ name: Verify VELIORA release on Windows
 
 on:
   push:
-    branches: ['qa/veliora-2.2.12']
+    branches: ['qa/veliora-2.2.13']
 
 jobs:
   verify:
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [clean, '2.2.10', '2.2.11']
+        scenario: [clean, '2.2.10', '2.2.11', '2.2.12']
     steps:
       - uses: actions/checkout@v4
         with:

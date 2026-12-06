@@ -12,9 +12,9 @@ Telegram и свободный интернет в одном окне — дл�
 
 ![VELIORA App — главный экран](docs/img/v21-home-light.png)
 
-## Стабильный выпуск VELIORA 2.2.12
+## Стабильный выпуск VELIORA 2.2.13
 
-[**Скачать установщик Windows x64**](https://github.com/gercikdaniil6-stack/VELIORA/releases/download/v2.2.12/VELIORA_App_2.2.12_x64-setup.exe) · [Что изменилось и контрольная сумма](https://github.com/gercikdaniil6-stack/VELIORA/releases/tag/v2.2.12).
+[**Скачать установщик Windows x64**](https://github.com/gercikdaniil6-stack/VELIORA/releases/download/v2.2.13/VELIORA_App_2.2.13_x64-setup.exe) · [Что изменилось и контрольная сумма](https://github.com/gercikdaniil6-stack/VELIORA/releases/tag/v2.2.13).
 
 В версиях с автоматическим обновлением откройте «Настройки → Обновления VELIORA». Для перехода с 2.2.5 и более ранних версий скачайте установщик.
 
